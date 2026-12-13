@@ -8,19 +8,19 @@
         openai_base_url: data.openai_base_url || "",
         openai_api_key: "",
         clear_openai_api_key: false,
-        notes_model: data.notes_model || "deepseek-chat",
+        notes_model: data.notes_model || "deepseek-flash",
         refine_model: data.refine_model || "",
         notes_strategy: data.notes_strategy === "transcript" ? "transcript" : "topics",
         vision_enabled: data.vision_enabled !== false,
         vision_base_url: data.vision_base_url || "",
         vision_api_key: "",
         clear_vision_api_key: false,
-        vision_model: data.vision_model || "",
-        transcription_backend: data.transcription_backend || "openai",
+        vision_model: data.vision_model || "qwen3-vl-plus",
+        transcription_backend: data.transcription_backend || "dashscope",
         asr_base_url: data.asr_base_url || "",
         asr_api_key: "",
         clear_asr_api_key: false,
-        asr_model: data.asr_model || "whisper-1",
+        asr_model: data.asr_model || "qwen-audio-3.1-asr-flash",
         dashscope_api_key: "",
         clear_dashscope_api_key: false,
         whisper_model: data.whisper_model || "small",
@@ -83,7 +83,8 @@
       };
     }
     var backend = String(data.transcription_backend || "openai").toLowerCase();
-    var asrLabel = backend === "dashscope" ? "百炼 Qwen3-ASR"
+    var resolvedAsrModel = (data.resolved && data.resolved.asr_model) || data.asr_model || "qwen3-asr-flash";
+    var asrLabel = backend === "dashscope" ? ("百炼 " + resolvedAsrModel)
       : backend === "local" ? ("Whisper " + (data.whisper_model || "small"))
       : (data.asr_model || "OpenAI 兼容");
     return {
@@ -148,10 +149,10 @@
           ? ("当前已配置：" + (data.openai_api_key_masked || "sk-***") + "（留空保持不变）")
           : "请输入 API Key（如 sk-...，Ollama 可留空）");
     var visionKeyHint = draft.clear_vision_api_key
-      ? "将在保存时清除视觉模型 API Key（改回复用主模型）"
+      ? "将在保存时清除视觉模型 API Key"
       : (data.vision_api_key_set
           ? ("已单独配置：" + (data.vision_api_key_masked || "sk-***") + "（留空保持不变）")
-          : "留空则复用上方对话大模型 API Key");
+          : "填入阿里云百炼 API Key（留空且下方已填百炼 Key 时将自动复用）");
     var asrKeyHint = draft.clear_asr_api_key
       ? "将在保存时清除 ASR API Key（改回复用主模型）"
       : (data.asr_api_key_set
@@ -161,10 +162,24 @@
       ? "将在保存时清除百炼 API Key"
       : (data.dashscope_api_key_set
           ? ("已配置：" + (data.dashscope_api_key_masked || "sk-***") + "（留空保持不变）")
-          : "请输入阿里云百炼 API Key（sk-...）");
+          : "请输入阿里云百炼 API Key（sk-...，与上方视觉 OCR 可共用同一个 Key）");
 
     var asrBackendPanel = "";
     if (backend === "dashscope") {
+      var dsModelValue = (draft.asr_model && draft.asr_model !== "whisper-1")
+        ? String(draft.asr_model).trim()
+        : "qwen-audio-3.1-asr-flash";
+      var dsPresets = [
+        { id: "qwen-audio-3.1-asr-flash", label: "qwen-audio-3.1-asr-flash（3.1 按 Token 计费，约 ¥0.08/h，推荐）" },
+        { id: "qwen-audio-3.0-asr-flash", label: "qwen-audio-3.0-asr-flash（3.0 原生接口，带词级时间戳）" },
+        { id: "qwen3-asr-flash", label: "qwen3-asr-flash（3.0 兼容接口，按秒计费 ¥0.79/h）" }
+      ];
+      var dsIsPreset = dsPresets.some(function (p) { return p.id === dsModelValue; });
+      var dsOptions = dsPresets.map(function (p) {
+        return '<option value="' + esc(p.id) + '"' + (dsModelValue === p.id ? ' selected' : '') + '>' + esc(p.label) + '</option>';
+      }).join("") + (!dsIsPreset && dsModelValue
+        ? '<option value="' + esc(dsModelValue) + '" selected>' + esc(dsModelValue) + '（自定义）</option>'
+        : "");
       asrBackendPanel =
         '<div class="model-field-grid">' +
         '<div class="model-field">' +
@@ -174,14 +189,107 @@
         (data.dashscope_api_key_set && !draft.clear_dashscope_api_key
           ? button("清除已存 Key", "clear-model-key", { small: true, quiet: true, attrs: { "data-key-field": "dashscope_api_key" } })
           : "") +
+        '</div></div>' +
+        '<div class="model-field">' +
+        '<label class="field-label" for="model-asr-model">百炼语音识别模型（ASR_MODEL）</label>' +
+        '<select id="model-asr-model" class="text-input">' + dsOptions + '</select>' +
         '</div>' +
-        '<small class="form-note">调用百炼原生 <code>qwen3-asr-flash</code> 接口，中文课堂识别准确率高，音频分段在内存中流式处理，不落盘永久保存。</small>' +
+        '<div class="model-field">' +
+        '<label class="field-label" for="model-asr-base-url">百炼接口 Base URL（选填）</label>' +
+        '<input id="model-asr-base-url" type="text" class="text-input" autocomplete="off" placeholder="留空默认使用阿里云百炼国内兼容地址" value="' + esc(draft.asr_base_url) + '">' +
         '</div>' +
-        '</div>';
+        '</div>' +
+        '<small class="form-note">支持 <code>qwen-audio-3.1-asr-flash</code>（自动走百炼原生接口并返回词级时间戳，按 Token 计费更省钱）及 <code>qwen3-asr-flash</code> 等版本；音频分段在内存中流式处理，不落盘保存。</small>';
     } else if (backend === "local") {
-      var localBadge = data.local_asr_available
-        ? '<span class="status-badge indexed">✓ 本机已安装 faster-whisper</span>'
-        : '<span class="status-badge urgent">⚠ 本机未安装 faster-whisper（请运行 uv sync --extra local-asr）</span>';
+      var la = state.localAsr || { loading: false, loaded: false, inspection: null, job: null, installerOpen: false, mirror: "official", variant: "cuda", error: "" };
+      var insp = la.inspection;
+      var job = la.job;
+      var jobRunning = Boolean(job && job.status === "running");
+      var gpu = insp && insp.gpu ? insp.gpu : null;
+      var fwReady = insp ? Boolean(insp.faster_whisper_installed) : Boolean(data.local_asr_available);
+      var cudaReady = insp ? Boolean(insp.cuda_ready) : false;
+
+      var localBadge = fwReady
+        ? ('<span class="status-badge indexed">✓ 本机已安装 faster-whisper' + (cudaReady ? '（GPU CUDA 已就绪）' : '（CPU 模式）') + '</span>')
+        : '<span class="status-badge urgent">未安装本机 faster-whisper（选装组件，可点击下方按钮自动检测显卡并一键安装）</span>';
+
+      var gpuSummary = "";
+      if (la.loading && !insp) {
+        gpuSummary = '<p class="form-note">正在检测本机 NVIDIA 显卡与 CUDA 驱动版本…</p>';
+      } else if (insp && insp.summary) {
+        gpuSummary = '<p class="local-asr-summary">' + esc(insp.summary) + '</p>';
+      } else if (la.error) {
+        gpuSummary = '<p class="form-note" role="alert">' + esc(la.error) + '</p>';
+      }
+
+      if (insp && insp.managed_directory) {
+        gpuSummary += '<p class="form-note">Coton 专用组件与模型目录 <code>' + esc(insp.managed_directory) + '</code></p>';
+      }
+      var installerBox = "";
+      if (la.installerOpen && !jobRunning) {
+        var canCuda = Boolean(gpu && gpu.has_nvidia_gpu && gpu.cuda12_supported);
+        var curVariant = la.variant === "cpu" ? "cpu" : (canCuda ? "cuda" : "cpu");
+        var curMirror = la.mirror || "official";
+        var mirrorList = (insp && insp.mirrors) || [
+          { id: "official", label: "官方默认源（PyPI + HuggingFace，适合已配置代理或海外网络）" },
+          { id: "tuna", label: "国内清华镜像（TUNA PyPI + HF-Mirror，适合校园网直连）" },
+          { id: "aliyun", label: "国内阿里云镜像（Aliyun PyPI + HF-Mirror）" }
+        ];
+        var mirrorOpts = mirrorList.map(function (m) {
+          return '<option value="' + esc(m.id) + '"' + (curMirror === m.id ? ' selected' : '') + '>' + esc(m.label) + '</option>';
+        }).join("");
+        var gpuHint = canCuda
+          ? ('检测到 ' + esc(gpu.gpu_name) + '（' + esc(gpu.vram_gb) + ' GB 显存，驱动支持 CUDA ' + esc(gpu.driver_cuda_version) + '），无需另装系统 CUDA Toolkit。')
+          : (gpu && gpu.has_nvidia_gpu && gpu.driver_too_old
+              ? ('检测到 ' + esc(gpu.gpu_name) + '，但驱动仅支持 CUDA ' + esc(gpu.driver_cuda_version) + '（需 ≥ 12.0），建议先升级显卡驱动或改选 CPU 版。')
+              : '未检测到 NVIDIA 独立显卡，建议安装轻量 CPU 版，或切换上方「阿里云百炼 3.1 ASR」。');
+        installerBox =
+          '<div class="local-asr-installer" role="region" aria-label="安装本地 Whisper 与 CUDA 加速">' +
+          '<p class="local-asr-installer-title">按需安装本地 Faster-Whisper（请选择版本与下载网络源）</p>' +
+          '<p class="form-note">' + gpuHint + '</p>' +
+          '<div class="model-field-grid">' +
+          '<div class="model-field"><label class="field-label" for="local-asr-variant">安装版本</label>' +
+          '<select id="local-asr-variant" class="text-input">' +
+          '<option value="cuda"' + (curVariant === "cuda" ? ' selected' : '') + (canCuda ? '' : ' disabled') + '>CUDA 12 GPU 加速版（约 500 MB，含 cuBLAS/cuDNN 运行库）</option>' +
+          '<option value="cpu"' + (curVariant === "cpu" ? ' selected' : '') + '>轻量 CPU 版（约 120 MB，无独显可用）</option>' +
+          '</select></div>' +
+          '<div class="model-field"><label class="field-label" for="local-asr-mirror">下载网络源（按你的网络环境选择）</label>' +
+          '<select id="local-asr-mirror" class="text-input">' + mirrorOpts + '</select></div>' +
+          '</div>' +
+          '<div class="local-asr-installer-actions">' +
+          button("确认下载并安装", "start-local-asr-install", { primary: true, small: true }) +
+          button("取消", "close-local-asr-installer", { small: true, quiet: true }) +
+          '</div></div>';
+      }
+
+      var jobPanel = "";
+      if (job && job.status && job.status !== "idle") {
+        var barPct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+        var jobCls = job.status === "error" ? "local-asr-job is-err" : (job.status === "done" ? "local-asr-job is-ok" : "local-asr-job");
+        var logsMarkup = (job.logs && job.logs.length)
+          ? '<details class="local-asr-logs"><summary>查看安装输出日志（最近 ' + job.logs.length + ' 行）</summary><pre>' + esc(job.logs.join("\n")) + '</pre></details>'
+          : "";
+        jobPanel =
+          '<div class="' + jobCls + '" role="status">' +
+          '<div class="local-asr-job-head"><strong>' + esc(job.stage || (jobRunning ? "正在安装…" : "")) + '</strong><span>' + esc(barPct) + '%</span></div>' +
+          (jobRunning ? '<div class="local-asr-bar"><div class="local-asr-bar-fill" style="width:' + barPct + '%"></div></div>' : '') +
+          '<p class="local-asr-job-msg">' + esc(job.message || "") + '</p>' +
+          logsMarkup +
+          '</div>';
+      }
+
+      var installBtnLabel = cudaReady
+        ? "重新检测 / 切换版本"
+        : (fwReady ? "检测显卡并安装 GPU CUDA 加速" : "检测显卡并一键安装本地 Whisper");
+      if (insp && insp.managed_directory) {
+        installBtnLabel = fwReady ? "重新安装本地 Whisper" : "安装本地 Whisper（CPU）";
+      }
+      var localActions =
+        '<div class="local-asr-actions">' +
+        button(la.loading ? "正在检测显卡…" : installBtnLabel, "open-local-asr-installer", { primary: !cudaReady, small: true, disabled: Boolean(jobRunning || la.loading) }) +
+        (fwReady ? button("卸载本地 Whisper（释放空间）", "uninstall-local-asr", { small: true, quiet: true, disabled: Boolean(jobRunning) }) : "") +
+        '</div>';
+
       var whisperModels = ["tiny", "base", "small", "medium", "large-v3"].map(function (m) {
         return '<option value="' + m + '"' + (draft.whisper_model === m ? ' selected' : '') + '>' + m + '</option>';
       }).join("");
@@ -192,7 +300,13 @@
         return '<option value="' + c + '"' + (draft.whisper_compute_type === c ? ' selected' : '') + '>' + c + '</option>';
       }).join("");
       asrBackendPanel =
+        '<div class="local-asr-card">' +
         '<div class="model-local-status">' + localBadge + '</div>' +
+        gpuSummary +
+        localActions +
+        installerBox +
+        jobPanel +
+        '</div>' +
         '<div class="model-field-grid model-field-grid-3">' +
         '<div class="model-field"><label class="field-label" for="model-whisper-model">Whisper 模型尺寸</label>' +
         '<select id="model-whisper-model" class="text-input">' + whisperModels + '</select></div>' +
@@ -221,24 +335,20 @@
 
     return breadcrumb([{ label: "我的课程", action: "open-dashboard" }, { label: "模型配置" }]) +
       '<div class="topline"><div><h1 class="page-title">' + esc(copy.title || "模型配置（BYOK）") + '</h1>' +
-      '<p class="page-desc">' + esc(copy.subtitle || "自由配置您自己的大模型、视觉识别与语音转写服务。所有 API Key 仅保存于本机 .env 文件。") + '</p></div></div>' +
+      '<p class="page-desc">' + esc(copy.subtitle || "保存后，API Key 会以明文写入本机 .env，方便下次使用。请勿分享该文件。") + '</p></div></div>' +
       '<div class="campus-trust-callout" data-byok-security-note>' +
-      '<strong>🔑 本地直连 · 开源无账号</strong> · ' +
-      '<span>' + esc(copy.security_note || "请求直接从本机发往您配置的 API 服务商或本地模型，不经过任何第三方中转服务器。") + '</span>' +
+      '<strong>使用云端模型前</strong> · ' +
+      '<span>' + esc(copy.security_note || "测试前请核对接口地址。云端服务会收到所需的音频、图片或文字，并可能按用量计费。") + '</span>' +
       '</div>' +
       (loading ? '<section class="panel" role="status">正在读取当前本机 .env 模型配置…</section>' : '') +
       (state.models && state.models.error ? '<p class="form-note" role="alert">' + esc(state.models.error) + '</p>' : '') +
       '<form id="models-config-form" class="models-config-form" data-models-form>' +
-      '<section class="panel model-config-section" data-model-presets-box>' +
-      '<div class="model-section-head"><div><h2>1 · 快速选择模型服务商预设</h2><p class="form-note">一键填入接口地址与推荐模型，不会清空您已填的独立密钥。</p></div></div>' +
-      '<div class="model-presets-row">' + (presetButtons || '<span class="form-note">连接面板后将显示可用服务商预设。</span>') + '</div>' +
-      '</section>' +
       '<section class="panel model-config-section" data-model-llm-card>' +
-      '<div class="model-section-head"><div><h2>2 · 对话大模型（课堂笔记 · 精细整理 · 导图自测 · AI 问答）</h2></div>' +
+      '<div class="model-section-head"><div><h2>1 · 对话大模型（课堂笔记 · 精细整理 · 导图自测 · AI 问答）</h2></div>' +
       '<span class="nav-status-pill ' + (data.llm_configured ? 'is-ready' : 'is-pending') + '">' + (data.llm_configured ? '✓ 已配置' : '待配置') + '</span></div>' +
       '<div class="model-field-grid">' +
-      '<div class="model-field"><label class="field-label" for="model-openai-base-url">API Base URL（OpenAI 兼容接口）</label>' +
-      '<input id="model-openai-base-url" type="text" class="text-input" autocomplete="off" placeholder="点击上方预设自动填充服务商 /v1 地址" value="' + esc(draft.openai_base_url) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-openai-base-url">API Base URL（默认 DeepSeek，更换服务商可手动修改）</label>' +
+      '<input id="model-openai-base-url" type="text" class="text-input" autocomplete="off" placeholder="默认已填 DeepSeek 地址，切换其他模型可手动修改" value="' + esc(draft.openai_base_url) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-openai-api-key">API Key</label>' +
       '<div class="model-secret-row">' +
       '<input id="model-openai-api-key" type="password" class="text-input" autocomplete="new-password" placeholder="' + esc(openaiKeyHint) + '" value="' + esc(draft.openai_api_key) + '">' +
@@ -247,9 +357,9 @@
         : "") +
       '</div></div>' +
       '<div class="model-field"><label class="field-label" for="model-notes-model">主模型（NOTES_MODEL）</label>' +
-      '<input id="model-notes-model" type="text" class="text-input" autocomplete="off" placeholder="deepseek-chat / gpt-4o / qwen-plus" value="' + esc(draft.notes_model) + '"></div>' +
+      '<input id="model-notes-model" type="text" class="text-input" autocomplete="off" placeholder="deepseek-flash / deepseek-v4-pro / qwen-plus" value="' + esc(draft.notes_model) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-refine-model">精细整理专用模型（选填，REFINE_MODEL）</label>' +
-      '<input id="model-refine-model" type="text" class="text-input" autocomplete="off" placeholder="留空则默认复用主模型（可填推理/长文本强模型如 deepseek-reasoner）" value="' + esc(draft.refine_model) + '"></div>' +
+      '<input id="model-refine-model" type="text" class="text-input" autocomplete="off" placeholder="留空则默认复用主模型（可填推理强模型如 deepseek-v4-pro）" value="' + esc(draft.refine_model) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-notes-strategy">默认笔记生成模式</label>' +
       '<select id="model-notes-strategy" class="text-input">' +
       '<option value="topics"' + (draft.notes_strategy === "topics" ? ' selected' : '') + '>按知识点模块精讲（推荐）</option>' +
@@ -262,22 +372,22 @@
       modelTestResultBanner("llm") +
       '</section>' +
       '<section class="panel model-config-section" data-model-vision-card>' +
-      '<div class="model-section-head"><div><h2>3 · 黑板板书与课件视觉识别（VLM OCR）</h2></div>' +
+      '<div class="model-section-head"><div><h2>2 · 黑板板书与课件视觉识别（VLM OCR）</h2></div>' +
       '<span class="nav-status-pill ' + (!draft.vision_enabled ? 'is-muted' : data.vision_configured ? 'is-ready' : 'is-pending') + '">' +
       (!draft.vision_enabled ? '已关闭' : data.vision_configured ? '✓ 可用' : '待配置') + '</span></div>' +
       '<label class="model-toggle-label"><input id="model-vision-enabled" type="checkbox"' + (draft.vision_enabled ? ' checked' : '') + '> <span>启用多模态视觉模型提取课堂黑板手写板书与数学公式（关闭则仅依赖语音转写 + PDF 课件文本）</span></label>' +
       '<div class="model-field-grid">' +
-      '<div class="model-field"><label class="field-label" for="model-vision-base-url">视觉模型 Base URL（选填）</label>' +
-      '<input id="model-vision-base-url" type="text" class="text-input" autocomplete="off" placeholder="留空则复用主模型 Base URL" value="' + esc(draft.vision_base_url) + '"></div>' +
-      '<div class="model-field"><label class="field-label" for="model-vision-api-key">视觉模型 API Key（选填）</label>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-base-url">视觉模型 Base URL（默认阿里云百炼，更换可手改）</label>' +
+      '<input id="model-vision-base-url" type="text" class="text-input" autocomplete="off" placeholder="默认已填阿里云百炼地址，更换其他服务商可手动修改" value="' + esc(draft.vision_base_url) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-api-key">视觉模型 API Key（与下方百炼 ASR 可共用）</label>' +
       '<div class="model-secret-row">' +
       '<input id="model-vision-api-key" type="password" class="text-input" autocomplete="new-password" placeholder="' + esc(visionKeyHint) + '" value="' + esc(draft.vision_api_key) + '">' +
       (data.vision_api_key_set && !draft.clear_vision_api_key
         ? button("清除已存 Key", "clear-model-key", { small: true, quiet: true, attrs: { "data-key-field": "vision_api_key" } })
         : "") +
       '</div></div>' +
-      '<div class="model-field"><label class="field-label" for="model-vision-model">视觉模型名称（选填）</label>' +
-      '<input id="model-vision-model" type="text" class="text-input" autocomplete="off" placeholder="如 qwen3-vl-plus / gpt-4o-mini（留空则复用主模型）" value="' + esc(draft.vision_model) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-model">视觉模型名称</label>' +
+      '<input id="model-vision-model" type="text" class="text-input" autocomplete="off" placeholder="默认 qwen3-vl-plus（更换其他服务商可手动修改）" value="' + esc(draft.vision_model) + '"></div>' +
       '</div>' +
       '<div class="model-section-actions">' +
       button(testing === "vision" ? "正在测试视觉模型…" : "测试视觉模型连接", "test-model-connection", { small: true, quiet: true, disabled: Boolean(testing || saving || !draft.vision_enabled), attrs: { "data-target": "vision" } }) +
@@ -285,12 +395,12 @@
       modelTestResultBanner("vision") +
       '</section>' +
       '<section class="panel model-config-section" data-model-asr-card>' +
-      '<div class="model-section-head"><div><h2>4 · 课堂回放语音转写（ASR）</h2></div>' +
+      '<div class="model-section-head"><div><h2>3 · 课堂回放语音转写（ASR）</h2></div>' +
       '<span class="nav-status-pill ' + (data.asr_configured ? 'is-ready' : 'is-pending') + '">' + (data.asr_configured ? '✓ 已配置' : '待配置') + '</span></div>' +
       '<div class="model-asr-tabs" role="tablist" aria-label="语音转写后端">' +
-      button("OpenAI 兼容接口", "select-asr-backend", { small: true, primary: backend === "openai", quiet: backend !== "openai", attrs: { "data-backend": "openai" } }) +
       button("阿里云百炼（推荐中文）", "select-asr-backend", { small: true, primary: backend === "dashscope", quiet: backend !== "dashscope", attrs: { "data-backend": "dashscope" } }) +
       button("本机 Faster-Whisper", "select-asr-backend", { small: true, primary: backend === "local", quiet: backend !== "local", attrs: { "data-backend": "local" } }) +
+      button("OpenAI 兼容接口", "select-asr-backend", { small: true, primary: backend === "openai", quiet: backend !== "openai", attrs: { "data-backend": "openai" } }) +
       '</div>' +
       asrBackendPanel +
       '<div class="model-section-actions">' +
@@ -300,7 +410,7 @@
       '</section>' +
       '<div class="model-save-bar">' +
       button(saving ? "正在写入 .env…" : "保存模型配置并应用", "save-model-settings", { primary: true, disabled: Boolean(saving) }) +
-      '<span class="form-note">保存后立即写入本机 <code>.env</code> 文件并热更新运行实例，无需重启服务。</span>' +
+      '<span class="form-note">密钥以明文保存。留空会保留原值，删除时请先点「清除已存 Key」再保存。</span>' +
       '</div>' +
       '</form>';
   }
@@ -359,6 +469,15 @@
     });
   }
 
+  function supportCard() {
+    return (
+      '<div class="sidebar-support-card" data-block="tech-support">' +
+      '<div class="sidebar-support-title">技术支持</div>' +
+      '<p class="sidebar-support-text">如遇使用问题，可联系 <a href="mailto:coton2026@126.com">coton2026@126.com</a></p>' +
+      '</div>'
+    );
+  }
+
   function shell(content) {
     var modelInfo = modelReadinessInfo();
     var modelPill = (!modelInfo.loaded && state.models && state.models.loading)
@@ -388,6 +507,7 @@
       '</nav><div class="sidebar-spacer"></div>' +
       activeModelSummaryCard("desktop") +
       updateCard() +
+      supportCard() +
       '</aside><header class="mobile-topbar"><div class="mobile-topbar-left">' +
       '<button type="button" class="mobile-overview" data-nav="dashboard" data-action="open-dashboard" aria-label="' +
       esc(COPY.nav.dashboard) +
@@ -406,7 +526,7 @@
       button(COPY.nav.mcp_hub || "AI 接入 (MCP)", "open-mcp-hub", { small: true, quiet: true }) +
       button(COPY.nav.campus_account || "教学网连接", "campus-account-settings", { small: true, quiet: true }) +
       '</div>' +
-      activeModelSummaryCard("mobile") + updateCard() +
+      activeModelSummaryCard("mobile") + updateCard() + supportCard() +
       '</div></details></header>' +
       '<main class="main"><div class="main-inner">' +
       content +

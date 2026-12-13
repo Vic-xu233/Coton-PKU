@@ -11,9 +11,10 @@ import logging
 import math
 import re
 import secrets
-import shutil
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -341,13 +342,20 @@ def _load_board_notes_ocr(job_dir: Path, max_items: int = 15) -> list[str]:
             data = json.loads(path.read_text("utf-8"))
         except (OSError, ValueError):
             continue
-        items = data.get("frames") if isinstance(data, dict) else data
-        if not isinstance(items, list):
+        items: list[dict[str, Any]] = []
+        if isinstance(data, dict):
+            if isinstance(data.get("notes"), dict):
+                raw_vals = [v for v in data["notes"].values() if isinstance(v, dict)]
+                raw_vals.sort(key=lambda r: float(r.get("timestamp") or 0.0))
+                items = raw_vals
+            elif isinstance(data.get("frames"), list):
+                items = [v for v in data["frames"] if isinstance(v, dict)]
+        elif isinstance(data, list):
+            items = [v for v in data if isinstance(v, dict)]
+        if not items:
             continue
         out: list[str] = []
         for item in items:
-            if not isinstance(item, dict):
-                continue
             text = str(item.get("ocr_text") or item.get("text") or item.get("summary") or "").strip()
             if text:
                 stamp = str(item.get("time") or item.get("timestamp") or "").strip()
@@ -367,6 +375,264 @@ def _collect_matched_courseware(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]], set[str]]:
     """Per-lecture courseware selection/matching is retired; refined notes rely purely on lecture audio + visual frames."""
     return [], [], [], set()
+
+
+def _text_bigrams(text: str) -> set[str]:
+    cleaned = re.sub(r"[\s`*_~#>\[\]()（）【】：:，,。.;；!！?？/\\|\"'“”‘’\-—]+", "", str(text or "").lower())
+    if len(cleaned) < 2:
+        return {cleaned} if cleaned else set()
+    return {cleaned[i : i + 2] for i in range(len(cleaned) - 1)}
+
+
+def _is_near_duplicate_ocr(prev_title: str, prev_content: str, cur_title: str, cur_content: str) -> bool:
+    if not prev_content or not cur_content:
+        return False
+    g1 = _text_bigrams(f"{prev_title} {prev_content}")
+    g2 = _text_bigrams(f"{cur_title} {cur_content}")
+    if not g1 or not g2:
+        return False
+    inter = len(g1 & g2)
+    union = len(g1 | g2)
+    smaller = min(len(g1), len(g2))
+    jaccard = inter / float(union) if union else 0.0
+    containment = inter / float(smaller) if smaller else 0.0
+    same_title = bool(prev_title and cur_title and _text_bigrams(prev_title) == _text_bigrams(cur_title))
+    return jaccard >= 0.72 or (same_title and containment >= 0.78) or containment >= 0.88
+
+
+def _parse_visual_timestamp_seconds(vis: dict[str, Any]) -> float:
+    t_str = str(vis.get("time") or "").strip()
+    m = re.match(r"^(\d{1,3}):(\d{2})$", t_str)
+    if m:
+        return float(int(m.group(1)) * 60 + int(m.group(2)))
+    url = str(vis.get("url") or "")
+    m2 = _FRAME_TS_RE.search(url)
+    if m2:
+        return float(int(m2.group(1)) * 60 + int(m2.group(2)))
+    return -1.0
+
+
+def _inject_fallback_visuals_if_sparse(
+    markdown: str,
+    visuals: list[dict[str, str]],
+    allowed_urls: set[str],
+    *,
+    min_images: int = 3,
+    target_max: int = 6,
+) -> str:
+    """Deterministically insert semantically matched, chronologically ordered visuals when the LLM omits them."""
+    if not markdown or not visuals:
+        return markdown
+    existing_matches = _MD_IMG_ANY_RE.findall(markdown)
+    if len(existing_matches) >= min_images:
+        return markdown
+
+    existing_urls = {u.strip() for _, u in existing_matches if u.strip()}
+    existing_names = {Path(u.split("?", 1)[0]).name for u in existing_urls}
+
+    # Build candidate pool with rich metadata, filtering out already-used or noisy/empty frames.
+    pool: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for vis in visuals:
+        if not isinstance(vis, dict):
+            continue
+        url = str(vis.get("url") or "").strip()
+        if not url or url in seen_urls or url in existing_urls:
+            continue
+        fname = Path(url.split("?", 1)[0]).name
+        if fname in existing_names:
+            continue
+        if allowed_urls and url not in allowed_urls and fname not in allowed_urls and f"keyframes/{fname}" not in allowed_urls:
+            continue
+        stitle = str(vis.get("slide_title") or "").strip()
+        scontent = str(vis.get("slide_content") or vis.get("ocr_hint") or "").strip()
+        sec_hint = str(vis.get("section") or "").strip()
+        cap_raw = str(vis.get("caption") or "").strip()
+        if _is_noisy_caption(stitle or cap_raw):
+            continue
+        ts = _parse_visual_timestamp_seconds(vis)
+        t_label = str(vis.get("time") or "").strip()
+        if not t_label and ts >= 0:
+            t_label = f"{int(ts) // 60:02d}:{int(ts) % 60:02d}"
+        kind = str(vis.get("kind") or "slide").strip()
+        text_blob = f"{stitle} {scontent} {sec_hint}".strip()
+        grams = _text_bigrams(text_blob)
+        eng_tokens = {tok.lower() for tok in re.findall(r"[A-Za-z][A-Za-z0-9_\\-]{2,}", text_blob)}
+        seen_urls.add(url)
+        pool.append({
+            "url": url,
+            "title": stitle,
+            "content": scontent,
+            "section": sec_hint,
+            "caption": cap_raw,
+            "time": t_label,
+            "ts": ts,
+            "kind": kind,
+            "grams": grams,
+            "eng": eng_tokens,
+            "richness": len(stitle) * 2 + len(scontent),
+        })
+
+    if not pool:
+        return markdown
+
+    # Prefer frames after the first 3 minutes (skip title/admin/idle opening frames) when enough exist.
+    substantive = [c for c in pool if (c["ts"] < 0 or c["ts"] >= 180.0) and c["richness"] >= 20]
+    if len(substantive) >= 3:
+        pool = substantive
+    else:
+        non_opening = [c for c in pool if c["ts"] < 0 or c["ts"] >= 180.0]
+        if len(non_opening) >= 3:
+            pool = non_opening
+
+    # Sort candidates chronologically (preserving original order when timestamps unavailable).
+    pool.sort(key=lambda c: (0 if c["ts"] >= 0 else 1, c["ts"]))
+
+    # Parse body sections (## / ###), skipping overview and self-check sections.
+    lines = markdown.splitlines()
+    n = len(lines)
+    sec_starts: list[tuple[int, int, str]] = []  # (line_idx, level, heading_text)
+    in_fence = False
+    for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if st.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m_h = re.match(r"^(#{2,3})\s+(.+?)\s*$", st)
+        if m_h:
+            sec_starts.append((idx, len(m_h.group(1)), m_h.group(2).strip()))
+
+    if not sec_starts:
+        return markdown
+
+    skip_kw = ("核心考点速览", "考前必看", "易错陷阱", "自检清单", "导读", "关键画面精选")
+    body_sections: list[dict[str, Any]] = []
+    for s_idx, (start_ln, level, heading) in enumerate(sec_starts):
+        end_ln = sec_starts[s_idx + 1][0] if s_idx + 1 < len(sec_starts) else n
+        if any(k in heading for k in skip_kw):
+            continue
+        # If an ## section immediately contains ### children with little own prose, prefer attaching to ### children.
+        if level == 2 and s_idx + 1 < len(sec_starts) and sec_starts[s_idx + 1][1] == 3:
+            own_prose = "\n".join(lines[start_ln + 1 : end_ln]).strip()
+            if len(own_prose) < 120:
+                continue
+        sec_lines = lines[start_ln + 1 : end_ln]
+        # Skip sections that already have an image embedded.
+        if any(_MD_IMG_ANY_RE.search(ln) for ln in sec_lines):
+            continue
+        # Find safe insertion line (before trailing blank lines, outside code fences).
+        insert_at = end_ln
+        while insert_at > start_ln + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        if insert_at <= start_ln + 1:
+            continue
+        sec_text = heading + "\n" + "\n".join(sec_lines)
+        body_sections.append({
+            "heading": heading,
+            "insert_at": insert_at,
+            "grams": _text_bigrams(sec_text),
+            "eng": {tok.lower() for tok in re.findall(r"[A-Za-z][A-Za-z0-9_\\-]{2,}", sec_text)},
+        })
+
+    if not body_sections:
+        return markdown
+
+    need = max(1, min(target_max - len(existing_matches), len(body_sections), len(pool)))
+    num_sec = len(body_sections)
+    num_cand = len(pool)
+
+    # Precompute semantic + chronological alignment score matrix [sec_i][cand_j].
+    scores: list[list[float]] = []
+    for si, sec in enumerate(body_sections):
+        sec_frac = si / float(max(1, num_sec - 1))
+        row_s: list[float] = []
+        for cj, cand in enumerate(pool):
+            gram_hits = len(sec["grams"] & cand["grams"])
+            eng_hits = len(sec["eng"] & cand["eng"])
+            sem = gram_hits * 0.35 + eng_hits * 2.2
+            cand_frac = cj / float(max(1, num_cand - 1))
+            pos_bonus = max(0.0, 1.5 - abs(sec_frac - cand_frac) * 2.5)
+            rich_bonus = min(1.0, cand["richness"] / 200.0)
+            row_s.append(sem + pos_bonus + rich_bonus)
+        scores.append(row_s)
+
+    # Select up to `need` (sec_i, cand_j) pairs maximizing total score with strictly increasing sec_i and cand_j.
+    # Small DP over (k_picked, sec_i, cand_j) since num_sec <= 40 and num_cand <= 28.
+    neg_inf = -1e9
+    best_pairs: list[tuple[int, int]] = []
+    # dp[i][j] = best score picking k pairs ending at (i, j)
+    prev_dp = [[scores[i][j] for j in range(num_cand)] for i in range(num_sec)]
+    parents: list[list[list[tuple[int, int] | None]]] = [
+        [[None for _ in range(num_cand)] for _ in range(num_sec)]
+    ]
+
+    for _k in range(2, need + 1):
+        cur_dp = [[neg_inf] * num_cand for _ in range(num_sec)]
+        cur_par: list[list[tuple[int, int] | None]] = [[None] * num_cand for _ in range(num_sec)]
+        # Build prefix max over prev_dp for O(S * C) transition
+        pref_val = [[neg_inf] * num_cand for _ in range(num_sec)]
+        pref_pos: list[list[tuple[int, int] | None]] = [[None] * num_cand for _ in range(num_sec)]
+        for i in range(num_sec):
+            for j in range(num_cand):
+                val = prev_dp[i][j]
+                pos: tuple[int, int] | None = (i, j) if val > neg_inf / 2 else None
+                if i > 0 and pref_val[i - 1][j] > val:
+                    val = pref_val[i - 1][j]
+                    pos = pref_pos[i - 1][j]
+                if j > 0 and pref_val[i][j - 1] > val:
+                    val = pref_val[i][j - 1]
+                    pos = pref_pos[i][j - 1]
+                pref_val[i][j] = val
+                pref_pos[i][j] = pos
+        for i in range(1, num_sec):
+            for j in range(1, num_cand):
+                if pref_pos[i - 1][j - 1] is not None:
+                    cur_dp[i][j] = pref_val[i - 1][j - 1] + scores[i][j]
+                    cur_par[i][j] = pref_pos[i - 1][j - 1]
+        prev_dp = cur_dp
+        parents.append(cur_par)
+
+    # Backtrack from the highest-scoring terminal state of size `need` (fallback to smaller k if needed).
+    for k_idx in range(len(parents) - 1, -1, -1):
+        # Re-evaluate final dp layer only for k_idx == len(parents) - 1; for need <= min(S, C) it is always feasible.
+        if k_idx == len(parents) - 1:
+            best_v = neg_inf
+            end_pos: tuple[int, int] | None = None
+            for i in range(num_sec):
+                for j in range(num_cand):
+                    if prev_dp[i][j] > best_v:
+                        best_v = prev_dp[i][j]
+                        end_pos = (i, j)
+            if end_pos is not None and best_v > neg_inf / 2:
+                cur = end_pos
+                layer = k_idx
+                while cur is not None and layer >= 0:
+                    best_pairs.append(cur)
+                    cur = parents[layer][cur[0]][cur[1]]
+                    layer -= 1
+                best_pairs.reverse()
+                break
+
+    if not best_pairs:
+        return markdown
+
+    # Insert images from bottom to top so line indices remain stable.
+    out_lines = list(lines)
+    for si, cj in reversed(best_pairs):
+        sec = body_sections[si]
+        cand = pool[cj]
+        label_kind = "课堂板书" if cand["kind"] == "board" else "课堂投影"
+        title_part = cand["title"] or re.sub(r"^\d+(?:\.\d+)*\s*", "", sec["heading"]).strip()
+        title_part = title_part.replace("[", "(").replace("]", ")")[:42]
+        time_part = f" · {cand['time']}" if cand["time"] else ""
+        cap = f"{title_part}（{label_kind}{time_part}）"
+        img_line = f"![{cap}]({cand['url']})"
+        ins = sec["insert_at"]
+        out_lines[ins:ins] = ["", img_line]
+
+    return "\n".join(out_lines).strip()
 
 
 def _sanitize_refined_markdown(content: str, allowed_urls: set[str]) -> str:
@@ -898,6 +1164,21 @@ def _extract_slide_visual_ocr(
             continue
         stitle = str(ocr_item.get("title") or "").strip()
         scontent = str(ocr_item.get("content") or "").strip()
+        # Deduplicate consecutive near-identical slides/animations, keeping the richer OCR entry.
+        if ordered_rows and _is_near_duplicate_ocr(
+            ordered_rows[-1]["title"], ordered_rows[-1]["content"], stitle, scontent
+        ):
+            if len(scontent) > len(ordered_rows[-1]["content"]):
+                ocr_chars -= len(ordered_rows[-1]["title"]) + len(ordered_rows[-1]["content"])
+                ordered_rows[-1] = {
+                    "file": fn,
+                    "time": str(entry.get("time") or ""),
+                    "kind": str(entry.get("kind") or "slide"),
+                    "title": stitle,
+                    "content": scontent,
+                }
+                ocr_chars += len(stitle) + len(scontent)
+            continue
         est_add = len(stitle) + len(scontent) + 28
         if ocr_chars + est_add > MAX_SLIDE_OCR_TOTAL_CHARS and ordered_rows:
             break
@@ -923,7 +1204,11 @@ def _build_bounded_refine_user_json(
     operation_context: dict[str, str] | None,
     max_bytes: int = 238_000,
 ) -> str:
-    """Serialize refine payload within request character and JSON-escaped byte caps."""
+    """Serialize refine payload within request character and JSON-escaped byte caps.
+
+    Preserves `available_visuals` semantic anchors (`slide_title`, `ocr_hint`, compact `slide_content`)
+    before trimming verbose `slide_visual_ocr` entries so the LLM does not lose visual-to-section cues.
+    """
     from ..ai_provider import llm_request_body_size
 
     def _fits(u_json: str) -> bool:
@@ -946,36 +1231,39 @@ def _build_bounded_refine_user_json(
 
     work = copy.deepcopy(payload_dict)
 
-    # 1. Remove duplicated slide_content from available_visuals (slide_visual_ocr carries the full text)
-    for vis in work.get("available_visuals") or []:
-        if isinstance(vis, dict):
-            vis.pop("slide_content", None)
-            if isinstance(vis.get("ocr_hint"), str) and len(vis["ocr_hint"]) > 80:
-                vis["ocr_hint"] = vis["ocr_hint"][:80]
-    user_json = json.dumps(work, ensure_ascii=False)
-    if _fits(user_json):
-        return user_json
-
-    # 2. Trim verbose OCR / courseware snippet text while preserving full slide/page coverage
-    for ocr_lim, cw_lim in ((150, 320), (100, 200)):
+    # 1. Trim verbose slide_visual_ocr / courseware snippets first while keeping available_visuals semantic anchors intact.
+    for ocr_lim, cw_lim in ((160, 320), (110, 200)):
         for row in work.get("slide_visual_ocr") or []:
             if isinstance(row, dict) and isinstance(row.get("content"), str) and len(row["content"]) > ocr_lim:
                 row["content"] = row["content"][:ocr_lim]
         for pg in work.get("matched_courseware_pages") or []:
             if isinstance(pg, dict) and isinstance(pg.get("text"), str) and len(pg["text"]) > cw_lim:
                 pg["text"] = pg["text"][:cw_lim]
+        for vis in work.get("available_visuals") or []:
+            if isinstance(vis, dict) and isinstance(vis.get("slide_content"), str) and len(vis["slide_content"]) > 140:
+                vis["slide_content"] = vis["slide_content"][:140]
         user_json = json.dumps(work, ensure_ascii=False)
         if _fits(user_json):
             return user_json
 
-    # 3. Uniformly downsample slide_visual_ocr if still above byte cap
+    # 2. Uniformly downsample slide_visual_ocr before dropping visual semantic fields.
     ocr_list = work.get("slide_visual_ocr") or []
-    for cap in (36, 24, 16):
+    for cap in (30, 20, 14):
         if len(ocr_list) > cap:
             work["slide_visual_ocr"] = _downsample_visual_candidates(ocr_list, cap)
             user_json = json.dumps(work, ensure_ascii=False)
             if _fits(user_json):
                 return user_json
+
+    # 3. Only if still over cap, drop duplicated slide_content from available_visuals while keeping slide_title & ocr_hint.
+    for vis in work.get("available_visuals") or []:
+        if isinstance(vis, dict):
+            vis.pop("slide_content", None)
+            if isinstance(vis.get("ocr_hint"), str) and len(vis["ocr_hint"]) > 140:
+                vis["ocr_hint"] = vis["ocr_hint"][:140]
+    user_json = json.dumps(work, ensure_ascii=False)
+    if _fits(user_json):
+        return user_json
 
     # 4. Proportionally trim raw_markdown and remaining extras until guaranteed under cap
     raw_md = str(work.get("raw_markdown") or "")
@@ -1087,6 +1375,20 @@ def _prerender_referenced_slide_pages(job, markdown: str, *, max_pages: int = 24
     return rendered
 
 
+# The synchronous endpoint and background queue can target the same lecture.
+_REFINE_LOCKS = [threading.Lock() for _ in range(64)]
+
+
+def _serialize_refinement(generate):
+    @wraps(generate)
+    def run(job, **kwargs):
+        lock = _REFINE_LOCKS[hash(job.directory.resolve()) % len(_REFINE_LOCKS)]
+        with lock:
+            return generate(job, **kwargs)
+    return run
+
+
+@_serialize_refinement
 def generate_refined_lecture_note(
     job,
     *,
@@ -1208,6 +1510,11 @@ def generate_refined_lecture_note(
     sanitized = _sanitize_refined_markdown(raw_refined, allowed_urls)
     if not sanitized:
         raise ValueError("AI 未返回有效的精编讲义内容，请稍后重试。")
+    sanitized = _inject_fallback_visuals_if_sparse(
+        sanitized,
+        merged_visuals[:MAX_MERGED_VISUALS],
+        allowed_urls,
+    )
 
     meta = {
         "schema": "refined-note-v1",
@@ -1231,6 +1538,19 @@ def generate_refined_lecture_note(
         _prerender_referenced_slide_pages(job, sanitized)
     except Exception:
         pass
+
+    try:
+        from .note_images import build_note_visual_sections, prune_unreferenced_keyframes
+
+        current_raw = (job.directory / "notes.md").read_text("utf-8")
+        if current_raw.strip() == cleaned_raw:
+            sections = build_note_visual_sections(job, course_id, recording_id, current_raw)
+            prune_unreferenced_keyframes(
+                job, sections, current_raw, course_id=course_id, recording_id=recording_id,
+                candidates=[*merged_visuals, *slide_visual_ocr],
+            )
+    except Exception:
+        logger.warning("Could not compact keyframes for %s", recording_id, exc_info=True)
 
     return {
         "ok": True,

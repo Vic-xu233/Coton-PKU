@@ -66,7 +66,7 @@ COURSE_COPY = {
     "recordings": {
         "save": "验证并连接",
         "saving": "正在验证…",
-        "verified": "教学网验证成功，已通过本地密钥加密连接。",
+        "verified": "教学网验证成功，登录凭据已明文保存到本机 .env。",
         "credentials_hint": "请填写 10 位北大学号（勿带邮箱后缀）与统一身份认证（IAAA）密码。",
         "username": "教学网账号（北大学号）",
         "password": "北大门户（IAAA）密码",
@@ -80,8 +80,8 @@ LAUNCH_COPY = {
 
 MODELS_COPY = {
     "title": "模型配置（BYOK）",
-    "subtitle": "自由配置您自己的大模型、视觉识别与语音转写服务。所有 API Key 仅保存于本机 .env 文件。",
-    "security_note": "本地直连模式：请求直接由您的电脑发送至所填 API 服务商或本地模型，不经过任何第三方中转服务器。",
+    "subtitle": "保存后，API Key 会以明文写入本机 .env，方便下次使用。请勿分享该文件。",
+    "security_note": "测试前请核对接口地址。云端服务会收到所需的音频、图片或文字，并可能按用量计费。",
     "save_success": "模型配置已保存到本机 .env 并立即生效。",
     "save_failed": "保存模型配置失败，请检查输入参数。",
     "test_success": "连接测试通过",
@@ -94,10 +94,10 @@ PANEL_COPY = {
     "launch": LAUNCH_COPY,
     "models": MODELS_COPY,
     "brand": {
-        "mark": "PKU",
-        "name": "All in One",
-        "note": "开源自托管工作台",
-        "title": "PKU All in One",
+        "mark": "CTN",
+        "name": "Coton",
+        "note": "Course to Notes",
+        "title": "Coton (Course to Notes)",
     },
     "nav": {
         "label": "主导航",
@@ -130,8 +130,8 @@ _PAGE_TEMPLATE = """<!doctype html>
 <link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f6f8f5">
-<title>__TITLE__ · 开源北大教学网学习工作台</title>
-<meta name="description" content="PKU All in One 开源本地版：连接北大教学网同步课件、作业 DDL 与通知，使用您自己的大模型、VLM 与语音转写（DeepSeek / OpenAI / 通义听悟百炼 / 本地 Whisper）生成课堂板书图文笔记，并通过 MCP 接入个人 AI 助手。">
+<title>__TITLE__ · 本地北大教学网学习工作台</title>
+<meta name="description" content="Coton (Course to Notes)：开源本地运行的北京大学教学网学习工作台，支持北大 App 扫码登录、课件同步、零落盘语音转写（DeepSeek / 阿里云百炼 / 本机 Faster-Whisper GPU 加速）与黑板板书视觉对齐笔记。">
 <link rel="stylesheet" href="__BASE__/app.css">
 </head>
 <body>
@@ -139,7 +139,7 @@ _PAGE_TEMPLATE = """<!doctype html>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <noscript>
   <main style="max-width:760px;margin:32px auto;padding:24px;font-family:system-ui,sans-serif;line-height:1.7">
-    <h1>PKU All in One · 开源本地工作台</h1>
+    <h1>Coton (Course to Notes) · 本地学习工作台</h1>
     <p>本工具为开源（MIT 协议）、纯本地运行的北京大学教学网学习工作台，请启用 JavaScript 后使用。</p>
     <ul>
       <li>本地直连北大教学网，同步课程、课件 PDF、作业要求与通知公告，不经任何第三方平台账号。</li>

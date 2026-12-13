@@ -196,20 +196,34 @@ def resolve_vision_config(settings: object) -> tuple[bool, str, str, str]:
     enabled = getattr(settings, "vision_enabled", True) is not False
     llm_base, llm_key, llm_model = resolve_llm_config(settings, "vision")
     base_url = str(getattr(settings, "vision_base_url", "") or "").strip().rstrip("/") or llm_base
-    api_key = str(getattr(settings, "vision_api_key", "") or "").strip() or llm_key
+    raw_vision_key = str(getattr(settings, "vision_api_key", "") or "").strip()
+    dashscope_key = str(getattr(settings, "dashscope_api_key", "") or "").strip()
+    if raw_vision_key:
+        api_key = raw_vision_key
+    elif "dashscope" in base_url.lower() and dashscope_key:
+        api_key = dashscope_key
+    elif "dashscope" in base_url.lower() and "dashscope" not in llm_base.lower():
+        api_key = ""
+    else:
+        api_key = llm_key
     model = str(getattr(settings, "vision_model", "") or "").strip() or llm_model
     return enabled, base_url, api_key, model
 
 
 def local_asr_available() -> bool:
     """Return True when ``faster_whisper`` is importable in the current environment."""
+    from . import mac_whisper
+
+    base = mac_whisper.root()
+    if base is not None:
+        return mac_whisper.installed(base)
     return importlib.util.find_spec("faster_whisper") is not None
 
 
 def resolve_asr_config(settings: object) -> dict[str, Any]:
     """Resolve normalized BYOK ASR settings across ``openai``, ``dashscope`` and ``local``."""
-    raw_backend = str(getattr(settings, "transcription_backend", "openai") or "openai").strip().lower()
-    backend = raw_backend if raw_backend in {"openai", "dashscope", "local"} else "openai"
+    raw_backend = str(getattr(settings, "transcription_backend", "dashscope") or "dashscope").strip().lower()
+    backend = raw_backend if raw_backend in {"openai", "dashscope", "local"} else "dashscope"
     has_local = local_asr_available()
 
     if backend == "local":
@@ -230,12 +244,19 @@ def resolve_asr_config(settings: object) -> dict[str, Any]:
     raw_asr_model = str(getattr(settings, "asr_model", "") or "").strip()
     llm_url = str(getattr(settings, "openai_base_url", "") or "").strip().rstrip("/")
     llm_key = str(getattr(settings, "openai_api_key", "") or "").strip()
+    vision_url = str(getattr(settings, "vision_base_url", "") or "").strip().rstrip("/")
+    vision_key = str(getattr(settings, "vision_api_key", "") or "").strip()
 
     if backend == "dashscope":
         base_url = raw_asr_url or "https://dashscope.aliyuncs.com/compatible-mode/v1"
         dashscope_key = str(getattr(settings, "dashscope_api_key", "") or "").strip()
-        api_key = dashscope_key or raw_asr_key or (llm_key if "dashscope" in llm_url.lower() else "")
-        model = "qwen3-asr-flash" if raw_asr_model in {"", "whisper-1"} else raw_asr_model
+        api_key = (
+            dashscope_key
+            or raw_asr_key
+            or (vision_key if "dashscope" in vision_url.lower() else "")
+            or (llm_key if "dashscope" in llm_url.lower() else "")
+        )
+        model = "qwen-audio-3.1-asr-flash" if raw_asr_model in {"", "whisper-1"} else raw_asr_model
         configured = bool(base_url and model and (api_key or is_local_base_url(base_url)))
     else:
         base_url = raw_asr_url or llm_url or "https://api.openai.com/v1"
@@ -568,18 +589,33 @@ def test_connection(settings: object, *, target: str = "llm") -> dict[str, Any]:
         backend = cfg["backend"]
         if backend == "local":
             if cfg["local_available"]:
-                return {
-                    "ok": True,
-                    "target": "asr",
-                    "backend": "local",
-                    "model": cfg["whisper_model"],
-                    "base_url": "local://faster-whisper",
-                    "latency_ms": int((time.monotonic() - t0) * 1000),
-                    "detail": (
-                        f"本地 Faster-Whisper 已就绪（模型：{cfg['whisper_model']} · "
-                        f"设备：{cfg['whisper_device']}）"
-                    ),
-                }
+                from .whisper_runtime import resolve_whisper_runtime
+
+                try:
+                    rt = resolve_whisper_runtime(settings)
+                    cuda_tag = "GPU CUDA 已就绪" if rt["device"] == "cuda" else "CPU 模式"
+                    return {
+                        "ok": True,
+                        "target": "asr",
+                        "backend": "local",
+                        "model": rt["model"],
+                        "base_url": "local://faster-whisper",
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "detail": (
+                            f"本地 Faster-Whisper 已就绪（模型：{rt['model']} · "
+                            f"配置：{rt['requested_device']} → 实际：{rt['device']} / {rt['compute_type']} · {cuda_tag}）"
+                        ),
+                    }
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "target": "asr",
+                        "backend": "local",
+                        "model": cfg["whisper_model"],
+                        "base_url": "local://faster-whisper",
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "detail": str(exc),
+                    }
             return {
                 "ok": False,
                 "target": "asr",

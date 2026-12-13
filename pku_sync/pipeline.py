@@ -218,6 +218,10 @@ def download_job(client: httpx.Client, job: RecordingJob, progress=None) -> Down
     The media host signs playback URLs with a short lifetime, so a URL stored by
     an earlier `sync` is usually stale by the time a download starts.
     """
+    if job.video.is_symlink():
+        if job.video.is_file():
+            return DownloadResult(path=job.video)
+        return DownloadResult(path=None, error="请重新连接保存录像的外接磁盘，或检查原文件是否移动。")
     resolve_error = _resolve_job_media(client, job)
     if resolve_error:
         return DownloadResult(path=None, error=resolve_error)
@@ -424,10 +428,27 @@ def stream_process_job(
                 )
                 source_context.extend(source_failures or [])
                 try:
-                    from .board_ocr import recognize_blackboard_frames
-                    board_sources = recognize_blackboard_frames(job.directory, transcript, settings)
+                    from .board_ocr import (
+                        bootstrap_slide_ocr_for_glossary,
+                        extract_ocr_glossary_source,
+                        recognize_blackboard_frames,
+                    )
+                    board_sources = recognize_blackboard_frames(
+                        job.directory, transcript, settings, course_title=job.label
+                    )
                     if board_sources:
                         source_context.extend(board_sources)
+                    has_readable_cw = any(
+                        isinstance(r, dict) and r.get("status") not in ("unreadable", "error")
+                        for r in source_context
+                    )
+                    if not has_readable_cw and keyframes:
+                        bootstrap_slide_ocr_for_glossary(job.directory, settings, course_title=job.label)
+                    glossary_source = extract_ocr_glossary_source(
+                        job.directory, board_sources, course_title=job.label
+                    )
+                    if glossary_source:
+                        source_context.append(glossary_source)
                 except Exception:
                     pass
             if stage:
@@ -508,10 +529,27 @@ def process_job(job: RecordingJob, settings, *, include_keyframes: bool = True, 
                 )
                 source_context.extend(source_failures or [])
                 try:
-                    from .board_ocr import recognize_blackboard_frames
-                    board_sources = recognize_blackboard_frames(job.directory, transcript, settings)
+                    from .board_ocr import (
+                        bootstrap_slide_ocr_for_glossary,
+                        extract_ocr_glossary_source,
+                        recognize_blackboard_frames,
+                    )
+                    board_sources = recognize_blackboard_frames(
+                        job.directory, transcript, settings, course_title=job.label
+                    )
                     if board_sources:
                         source_context.extend(board_sources)
+                    has_readable_cw = any(
+                        isinstance(r, dict) and r.get("status") not in ("unreadable", "error")
+                        for r in source_context
+                    )
+                    if not has_readable_cw and keyframes:
+                        bootstrap_slide_ocr_for_glossary(job.directory, settings, course_title=job.label)
+                    glossary_source = extract_ocr_glossary_source(
+                        job.directory, board_sources, course_title=job.label
+                    )
+                    if glossary_source:
+                        source_context.append(glossary_source)
                 except Exception:
                     pass
             notes = write_notes(

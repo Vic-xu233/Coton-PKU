@@ -369,8 +369,14 @@ def find_static_leftover_boards(keyframes_dir: Path) -> set[str]:
         if f0 is None:
             return set()
         g0 = cv2.resize(f0, (320, 180))
-        # Must also have a bright projector screen in the room
-        if float(np.mean(g0 > 190)) < 0.16:
+        # Must also have a real bright projector screen with slide content (not a blank white wall)
+        bright_mask = (g0 > 190).astype(np.uint8)
+        if float(np.mean(bright_mask)) < 0.16:
+            _STATIC_LEFTOVER_CACHE[dir_key] = set()
+            return set()
+        bright_inner = cv2.erode(bright_mask, np.ones((7, 7), np.uint8)) > 0
+        g0_edges = cv2.Canny(g0, 45, 135) > 0
+        if not np.any(bright_inner) or float(np.mean(g0_edges[bright_inner])) < 0.015:
             _STATIC_LEFTOVER_CACHE[dir_key] = set()
             return set()
         p1 = None
@@ -387,10 +393,18 @@ def find_static_leftover_boards(keyframes_dir: Path) -> set[str]:
         if f1 is None:
             return set()
         g1 = cv2.resize(f1, (320, 180))
-        ul_diff = float(np.mean(np.abs(g0[32:72, 10:145].astype(np.float32) - g1[32:72, 10:145].astype(np.float32))))
-        ur_diff = float(np.mean(np.abs(g0[32:72, 165:305].astype(np.float32) - g1[32:72, 165:305].astype(np.float32))))
-        is_right_board = float(np.mean(g0[32:72, 165:305])) < float(np.mean(g0[32:72, 10:145]))
-        board_diff = ur_diff if is_right_board else ul_diff
+        # Compare actual chalkboard pixels (covering lower wall boards, not just upper white wall)
+        bg0 = cv2.medianBlur(g0, 15)
+        roi0 = g0[32:162, 10:310]
+        roi1 = g1[32:162, 10:310]
+        board_mask = (bg0[32:162, 10:310] >= 18) & (bg0[32:162, 10:310] <= 140)
+        if float(np.mean(board_mask)) >= 0.08:
+            board_diff = float(np.mean(np.abs(roi0[board_mask].astype(np.float32) - roi1[board_mask].astype(np.float32))))
+        else:
+            ul_diff = float(np.mean(np.abs(g0[32:72, 10:145].astype(np.float32) - g1[32:72, 10:145].astype(np.float32))))
+            ur_diff = float(np.mean(np.abs(g0[32:72, 165:305].astype(np.float32) - g1[32:72, 165:305].astype(np.float32))))
+            is_right_board = float(np.mean(g0[32:72, 165:305])) < float(np.mean(g0[32:72, 10:145]))
+            board_diff = ur_diff if is_right_board else ul_diff
         if board_diff < 7.0:
             board_paths = [p for p in all_jpgs if is_blackboard_frame(p)]
             if len(board_paths) >= 3:
@@ -544,7 +558,7 @@ def _save_cached_board_notes(keyframes_dir: Path, notes_map: dict[str, dict]) ->
         tmp.unlink(missing_ok=True)
 
 
-def _default_vision_ask(settings) -> Callable[[bytes, str], str] | None:
+def _default_vision_ask(settings, *, course_title: str = "") -> Callable[[bytes, str], str] | None:
     """Return a callable that queries the BYOK multimodal model when configured."""
     if settings is None:
         return None
@@ -553,12 +567,17 @@ def _default_vision_ask(settings) -> Callable[[bytes, str], str] | None:
     if not is_vision_configured(settings):
         return None
 
+    clean_course = str(course_title or "").strip()
+
     def ask(image_bytes: bytes, spoken_context: str) -> str:
         b64 = base64.b64encode(image_bytes).decode("ascii")
-        user_text = "请识别画面中的课堂板书公式与关键推导。"
+        parts = []
+        if clean_course:
+            parts.append(f"当前课程：《{clean_course}》（请结合本学科专业术语辨认手写英文与符号，避免跨领域误读）。")
+        parts.append("请识别画面中的课堂板书公式与关键推导。")
         if spoken_context:
-            user_text += f"\n老师此时口述参考：{spoken_context}"
-        body = call_vision(_VISION_SYSTEM, user_text, [b64], settings, json_mode=False)
+            parts.append(f"老师此时口述参考：{spoken_context}")
+        body = call_vision(_VISION_SYSTEM, "\n".join(parts), [b64], settings, json_mode=False)
         return str(body.get("content") or "").strip()
 
     return ask
@@ -571,6 +590,7 @@ def recognize_blackboard_frames(
     *,
     vision_ask: Callable[[bytes, str], str] | None = None,
     max_frames: int = MAX_BOARD_OCR_FRAMES,
+    course_title: str = "",
 ) -> list[dict]:
     """Recognize formulas/text on pure blackboard keyframes and return courseware-compatible rows."""
     keyframes_dir = Path(job_dir) / "keyframes"
@@ -597,7 +617,7 @@ def recognize_blackboard_frames(
         pass
 
     cached = load_cached_board_notes(keyframes_dir)
-    ask_fn = vision_ask or _default_vision_ask(settings)
+    ask_fn = vision_ask or _default_vision_ask(settings, course_title=course_title)
     static_leftover = find_static_leftover_boards(keyframes_dir)
     candidates: list[tuple[float, dict, Path, str]] = []
 
@@ -685,3 +705,325 @@ def recognize_blackboard_frames(
     if updated:
         _save_cached_board_notes(keyframes_dir, cached)
     return sources
+
+
+SLIDE_OCR_FILENAME = "slide-ocr.json"
+OCR_GLOSSARY_LOCATOR = "ocr-glossary"
+
+_EN_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "had",
+    "not", "but", "you", "your", "our", "their", "its", "can", "will", "may", "also", "more", "most",
+    "some", "such", "than", "then", "into", "over", "only", "very", "used", "using", "use", "about",
+    "which", "when", "where", "what", "who", "how", "why", "all", "any", "each", "other", "both",
+    "between", "through", "should", "could", "would", "there", "here", "these", "those", "been",
+    "being", "one", "two", "three", "first", "second", "third", "part", "section", "page", "slide",
+    "figure", "table", "example", "examples", "note", "notes", "work", "study", "paper", "based",
+    "new", "old", "good", "bad", "high", "low", "many", "much", "well", "just", "like", "make",
+    "same", "different", "often", "usually", "however", "therefore", "thus", "e.g", "i.e", "etc",
+})
+
+_FACT_LINE_RE = re.compile(
+    r"(?:midterm|final\s*exam|期中|期末|考试|随堂测验|作业要求|提交截止|deadline|ddl|"
+    r"教室|新奥\s*\d+|理教\s*\d+|一教\s*\d+|二教\s*\d+|三教\s*\d+|四教\s*\d+|光华\s*\d+|国关\s*\d+|"
+    r"gb/t\s*\d+|\(\d{7,8}\))",
+    re.I,
+)
+_NOISY_FACT_RE = re.compile(r"(?:模糊|无法识别|擦净|不可辨|同\s*frame_|滑动时间窗|板书内容严重)", re.I)
+
+
+def load_cached_slide_ocr(keyframes_dir: Path) -> list[dict]:
+    """Load persisted slide/projection OCR entries from `keyframes/slide-ocr.json`."""
+    path = Path(keyframes_dir) / SLIDE_OCR_FILENAME
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    frames = data.get("frames") if isinstance(data, dict) else None
+    if not isinstance(frames, dict):
+        return []
+    rows: list[tuple[float, dict]] = []
+    for fname, val in frames.items():
+        if not isinstance(fname, str) or not isinstance(val, dict):
+            continue
+        content = str(val.get("content") or "").strip()
+        title = str(val.get("title") or "").strip()
+        if not content and not title:
+            continue
+        t_str = str(val.get("time") or "").strip()
+        ts = 0.0
+        m_t = re.match(r"^(\d{1,3}):(\d{2})$", t_str)
+        if m_t:
+            ts = float(int(m_t.group(1)) * 60 + int(m_t.group(2)))
+        else:
+            m_f = re.search(r"_(\d{1,3})m(\d{2})s\b", fname)
+            if m_f:
+                ts = float(int(m_f.group(1)) * 60 + int(m_f.group(2)))
+        rows.append((ts, {"file": fname, "time": t_str, "title": title, "content": content}))
+    rows.sort(key=lambda pair: pair[0])
+    return [row for _, row in rows]
+
+
+def bootstrap_slide_ocr_for_glossary(
+    job_dir: Path,
+    settings,
+    *,
+    course_title: str = "",
+    max_frames: int = 10,
+) -> list[dict]:
+    """Run a lightweight batched VLM OCR pass on representative slide keyframes before notes.md generation.
+
+    Results are written directly into `keyframes/slide-ocr.json` in the exact format reused by
+    `refined_notes.py`, so downstream refinement reuses them at zero extra vision cost.
+    """
+    keyframes_dir = Path(job_dir) / "keyframes"
+    existing = load_cached_slide_ocr(keyframes_dir)
+    if existing:
+        return existing
+    if settings is None:
+        return []
+    from .ai_provider import call_vision, is_vision_configured
+
+    if not is_vision_configured(settings):
+        return []
+
+    index_path = keyframes_dir / "index.json"
+    if not index_path.is_file():
+        return []
+    try:
+        raw_index = json.loads(index_path.read_text("utf-8"))
+        keyframes = raw_index.get("keyframes", []) if isinstance(raw_index, dict) else []
+    except (OSError, ValueError):
+        return []
+    if not isinstance(keyframes, list) or not keyframes:
+        return []
+
+    candidates: list[tuple[float, str, str, Path]] = []
+    for item in keyframes:
+        if not isinstance(item, dict):
+            continue
+        fname = item.get("file")
+        if not isinstance(fname, str) or Path(fname).name != fname:
+            continue
+        path = keyframes_dir / fname
+        if not path.is_file():
+            continue
+        if is_blackboard_frame(path):
+            continue
+        try:
+            ts = float(item.get("timestamp", 0.0))
+        except (TypeError, ValueError):
+            ts = 0.0
+        t_label = str(item.get("time") or f"{int(ts) // 60:02d}:{int(ts) % 60:02d}")
+        candidates.append((ts, fname, t_label, path))
+
+    if not candidates:
+        return []
+    candidates.sort(key=lambda r: r[0])
+    in_class = [c for c in candidates if c[0] >= 60.0]
+    pool = in_class if len(in_class) >= 4 else candidates
+    if len(pool) > max_frames:
+        step = (len(pool) - 1) / float(max(1, max_frames - 1))
+        picked = [pool[min(len(pool) - 1, int(round(i * step)))] for i in range(max_frames)]
+        # Deduplicate while preserving order
+        seen_fn: set[str] = set()
+        selected = []
+        for item in picked:
+            if item[1] not in seen_fn:
+                seen_fn.add(item[1])
+                selected.append(item)
+    else:
+        selected = pool
+
+    from .panel.refined_notes import VISION_OCR_SYSTEM, _parse_vision_batch_json, _prepare_vision_jpeg_b64
+
+    frames_map: dict[str, dict] = {}
+    batch_size = 5
+    clean_course = str(course_title or "").strip()
+    for start in range(0, len(selected), batch_size):
+        batch = selected[start : start + batch_size]
+        prepared = []
+        for ts, fname, t_label, path in batch:
+            b64 = _prepare_vision_jpeg_b64(path)
+            if not b64:
+                continue
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            prepared.append({"fname": fname, "time": t_label, "sha256": digest, "b64": b64})
+        if not prepared:
+            continue
+        labels = "\n".join(f"- {it['fname']} (时间 {it['time']})" for it in prepared)
+        course_hint = f"课程：《{clean_course}》\n" if clean_course else ""
+        prompt = (
+            f"{course_hint}下面按顺序提供 {len(prepared)} 张大学课堂PPT投影截图：\n{labels}\n\n"
+            "请严格输出一个 JSON 对象，key 为上述精确文件名，value 为 "
+            '{"title": "简短标题(<=18字)", "content": "完整提取画面核心标题、专业英文术语、代码/宏包名、编号条目与公式($...$)(<=220字)，忽略右上角监控小窗和水印"}。'
+            "不要输出任何 JSON 之外的文字。"
+        )
+        try:
+            resp = call_vision(VISION_OCR_SYSTEM, prompt, [it["b64"] for it in prepared], settings, json_mode=True)
+            parsed = _parse_vision_batch_json(str((resp or {}).get("content") or ""))
+        except Exception as exc:
+            logger.warning("bootstrap slide OCR batch skipped: %s", type(exc).__name__)
+            continue
+        by_base = {Path(str(k)).name: v for k, v in parsed.items()} if parsed else {}
+        for it in prepared:
+            fn = it["fname"]
+            raw_val = parsed.get(fn) if fn in parsed else by_base.get(fn)
+            title_s = ""
+            content_s = ""
+            if isinstance(raw_val, dict):
+                title_s = str(raw_val.get("title") or "").strip()[:40]
+                content_s = str(raw_val.get("content") or "").strip()[:360]
+            elif isinstance(raw_val, str):
+                content_s = raw_val.strip()[:360]
+            if content_s:
+                frames_map[fn] = {
+                    "sha256": it["sha256"],
+                    "time": it["time"],
+                    "title": title_s,
+                    "content": content_s,
+                }
+
+    if frames_map:
+        try:
+            dst = keyframes_dir / SLIDE_OCR_FILENAME
+            tmp = dst.with_name(f"{SLIDE_OCR_FILENAME}.tmp")
+            tmp.write_text(json.dumps({"version": 1, "frames": frames_map}, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(dst)
+        except OSError:
+            pass
+    return load_cached_slide_ocr(keyframes_dir)
+
+
+def extract_ocr_glossary_source(
+    job_dir: Path,
+    board_sources: list[dict] | None = None,
+    *,
+    course_title: str = "",
+    max_chars: int = 950,
+) -> dict | None:
+    """Build a compact, authoritative OCR glossary & key-fact entry to feed into notes.md generation.
+
+    Extracts domain English terms, LaTeX commands/packages, abbreviations, exam/room notices,
+    and slide titles from cached blackboard OCR (`board-notes.json`) and slide OCR (`slide-ocr.json`).
+    """
+    keyframes_dir = Path(job_dir) / "keyframes"
+    raw_texts: list[str] = []
+    slide_titles: list[str] = []
+    seen_titles: set[str] = set()
+
+    for row in board_sources or []:
+        if isinstance(row, dict):
+            txt = str(row.get("text") or "").strip()
+            if txt:
+                raw_texts.append(txt)
+
+    if not raw_texts:
+        cached_boards = load_cached_board_notes(keyframes_dir)
+        ordered_b = sorted(
+            (v for v in cached_boards.values() if isinstance(v, dict)),
+            key=lambda r: float(r.get("timestamp") or 0.0),
+        )
+        for entry in ordered_b:
+            txt = str(entry.get("text") or "").strip()
+            if txt:
+                raw_texts.append(txt)
+
+    slide_rows = load_cached_slide_ocr(keyframes_dir)
+    for row in slide_rows:
+        stitle = str(row.get("title") or "").strip()
+        scontent = str(row.get("content") or "").strip()
+        if stitle and stitle not in seen_titles and len(stitle) >= 3:
+            seen_titles.add(stitle)
+            slide_titles.append(stitle)
+        if scontent:
+            raw_texts.append(scontent)
+
+    if not raw_texts and not slide_titles:
+        return None
+
+    combined = "\n".join(raw_texts)
+
+    # 1. Extract authoritative notices / locations / IDs (e.g., exam room "新奥 1006", course IDs)
+    facts: list[str] = []
+    seen_facts: set[str] = set()
+    for line in combined.splitlines():
+        ln = re.sub(r"^[\s\-*•]+", "", line).strip()
+        if not ln or len(ln) < 4 or _NOISY_FACT_RE.search(ln):
+            continue
+        ln = re.sub(r"^(?:左|右|中)\d*[：:]\s*", "", ln)
+        if _FACT_LINE_RE.search(ln):
+            compact = re.sub(r"\s+", " ", ln).strip("` ")[:72]
+            norm_k = re.sub(r"[\s，,；;：:]+", "", compact.lower())[:28]
+            if norm_k not in seen_facts:
+                seen_facts.add(norm_k)
+                facts.append(compact)
+            if len(facts) >= 3:
+                break
+
+    # 2. Extract English technical terms, acronyms, LaTeX commands/packages, and hyphenated terms
+    term_counts: dict[str, int] = {}
+    term_display: dict[str, str] = {}
+    # Match LaTeX commands like \mathrm, \texttt, \documentclass, or English identifiers/acronyms/packages
+    for m in re.finditer(
+        r"\\[A-Za-z]{2,24}|[A-Z]{2,8}(?:[/-][A-Za-z0-9]{1,8})?|[A-Za-z][A-Za-z0-9_.\-]{2,28}",
+        combined,
+    ):
+        tok = m.group(0).strip(".-_")
+        if len(tok) < 2:
+            continue
+        low = tok.lower()
+        if low in _EN_STOPWORDS:
+            continue
+        # Filter pure lowercase common words unless they look technical (camelCase, acronym, package, hyphen, backslash, digits)
+        is_special = (
+            tok.startswith("\\")
+            or any(ch.isupper() for ch in tok[1:])
+            or tok.isupper()
+            or any(ch in tok for ch in ("-", "_", ".", "/"))
+            or any(ch.isdigit() for ch in tok)
+            or len(tok) >= 7
+        )
+        if not is_special and low not in {"latex", "bibtex", "miktex", "zotero", "wiley", "scopus", "cnki", "mems", "darcy", "nusselt", "prandtl", "stokes", "matlab", "georgia"}:
+            continue
+        # Skip raw LaTeX formatting primitives that are not domain vocabulary
+        if tok in {"\\frac", "\\dfrac", "\\left", "\\right", "\\quad", "\\partial", "\\text", "\\cdot", "\\Big", "\\bar", "\\tilde"}:
+            continue
+        term_counts[low] = term_counts.get(low, 0) + 1
+        # Prefer cased version (e.g., TeXstudio over texstudio)
+        if low not in term_display or (any(c.isupper() for c in tok) and not any(c.isupper() for c in term_display[low])):
+            term_display[low] = tok
+
+    ranked_terms = sorted(
+        term_counts.items(),
+        key=lambda kv: (-kv[1], 0 if term_display[kv[0]].startswith("\\") or term_display[kv[0]].isupper() else 1, -len(term_display[kv[0]])),
+    )
+    terms_list = [term_display[k] for k, _ in ranked_terms[:40]]
+
+    sections: list[str] = []
+    header = "本讲板书/投影 OCR 权威校准词表（仅用于纠正同音/英文 ASR 听写错字，不作为未讲内容扩写"
+    if course_title:
+        header += f"，课程：{course_title}"
+    header += "）："
+    sections.append(header)
+    if facts:
+        fact_line = "【关键通知与编号核对】" + "；".join(facts)
+        sections.append(fact_line[:240])
+    if terms_list:
+        term_line = "【权威英文术语/宏包/缩写】" + "、".join(terms_list)
+        sections.append(term_line[:460])
+    if slide_titles:
+        title_line = "【课堂投影页主题】" + " / ".join(slide_titles[:14])
+        sections.append(title_line[:240])
+
+    body = "\n".join(sections).strip()
+    if len(body) > max_chars:
+        body = body[: max_chars - 1].rstrip("、； /") + "…"
+
+    return {
+        "title": "课堂板书与投影关键术语校准表（OCR提取）",
+        "locator": OCR_GLOSSARY_LOCATOR,
+        "text": body,
+        "status": "readable",
+    }

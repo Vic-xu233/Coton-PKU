@@ -695,59 +695,13 @@ def transcribe(video: Path, target: Path, settings) -> dict:
     if target.exists():
         return json.loads(target.read_text("utf-8"))
 
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError as exc:
-        raise RuntimeError(
-            "本地语音识别需要安装 faster-whisper：请运行 `uv sync --extra local-asr`，"
-            "或在「模型配置」中切换为 OpenAI 兼容 / 阿里云百炼语音转写接口。"
-        ) from exc
+    from .whisper_runtime import transcribe_with_faster_whisper
 
-    device = str(getattr(settings, "whisper_device", "auto") or "auto").strip().lower()
-    if device == "auto":
-        try:
-            import ctranslate2
-
-            device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
-        except Exception:
-            device = "cpu"
-    compute_type = str(getattr(settings, "whisper_compute_type", "auto") or "auto").strip().lower()
-    if compute_type == "auto":
-        compute_type = "float16" if device == "cuda" else "int8"
-
-    whisper_model = str(getattr(settings, "whisper_model", "small") or "small").strip()
-    model = WhisperModel(
-        whisper_model,
-        device=device,
-        compute_type=compute_type,
+    payload = transcribe_with_faster_whisper(
+        video,
+        settings,
+        to_simplified_fn=to_simplified,
     )
-    started = time.time()
-    segments, info = model.transcribe(
-        str(video),
-        language="zh",
-        beam_size=5,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
-    )
-
-    entries = [
-        {
-            "start": round(seg.start, 2),
-            "end": round(seg.end, 2),
-            "text": to_simplified(seg.text.strip()),
-        }
-        for seg in segments
-        if seg.text.strip()
-    ]
-    payload = {
-        "video": video.name,
-        "language": getattr(info, "language", "zh") or "zh",
-        "duration": entries[-1]["end"] if entries else 0,
-        "elapsed": round(time.time() - started, 1),
-        "model": whisper_model,
-        "device": device,
-        "segments": entries,
-    }
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=1), "utf-8")
     return payload

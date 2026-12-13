@@ -241,3 +241,141 @@ def test_missing_window_with_unreadable_video_does_not_publish_previous_slide(tm
         publish_note_images(Notion(), "note", tmp_path, body_offset=0)
     assert target.read_bytes() == saved
 
+
+def test_visual_sections_keep_monotonic_timestamps_across_sibling_h3(tmp_path, monkeypatch):
+    from pku_sync.panel.note_images import build_note_visual_sections
+
+    folder = tmp_path / "keyframes"
+    folder.mkdir()
+    frames = [
+        {"file": "f_0400.jpg", "timestamp": 400.0, "time": "06:40"},
+        {"file": "f_0900.jpg", "timestamp": 900.0, "time": "15:00"},
+    ]
+    for row in frames:
+        (folder / row["file"]).write_bytes(b"jpg")
+    (folder / "index.json").write_text(json.dumps({"keyframes": frames}), "utf-8")
+
+    # Even though the later frame scores higher, sibling ### headings under one ## window
+    # must advance chronologically rather than picking 15:00 then 06:40.
+    scores = {"f_0400.jpg": 1.0, "f_0900.jpg": 9.0}
+    monkeypatch.setattr("pku_sync.panel.note_images._visual_score", lambda p: scores[p.name])
+    monkeypatch.setattr("pku_sync.panel.note_images._saved_visual_windows", lambda j, m: [])
+    monkeypatch.setattr("pku_sync.panel.note_images._is_useless_visual_frame", lambda *a, **k: False)
+    monkeypatch.setattr("pku_sync.board_ocr.is_blackboard_frame", lambda *a, **k: False)
+    monkeypatch.setattr("pku_sync.panel.note_images._frame_content_signature", lambda p: (p.name,))
+    monkeypatch.setattr("pku_sync.panel.note_images._are_near_duplicate_frames", lambda a, b: a == b)
+    monkeypatch.setattr("pku_sync.panel.note_images._load_small_frame", lambda p: None)
+
+    md = (
+        "# 课程\n\n"
+        "## 大节 [06:00–18:00]\n\n"
+        "### 小节一\n\n" + ("内容甲。" * 40) + "\n\n"
+        "### 小节二\n\n" + ("内容乙。" * 40) + "\n"
+    )
+    job = SimpleNamespace(directory=tmp_path, course_dir=tmp_path.parent)
+    vis = build_note_visual_sections(job, "c1", "r1", md)
+    assert vis is not None
+    stamps = [v["timestamp"] for v in vis]
+    assert stamps == sorted(stamps)
+    assert stamps == [400.0, 900.0]
+
+
+def test_visual_sections_do_not_duplicate_or_far_borrow_board_notes(tmp_path, monkeypatch):
+    from pku_sync.panel.note_images import build_note_visual_sections
+
+    folder = tmp_path / "keyframes"
+    folder.mkdir()
+    frames = [
+        {"file": "f_2830.jpg", "timestamp": 2830.0, "time": "47:10"},
+        {"file": "f_3314.jpg", "timestamp": 3314.0, "time": "55:14"},
+    ]
+    for row in frames:
+        (folder / row["file"]).write_bytes(b"jpg")
+    (folder / "index.json").write_text(json.dumps({"keyframes": frames}), "utf-8")
+    (folder / "board-notes.json").write_text(
+        json.dumps({
+            "version": 1,
+            "notes": {
+                "f_2774.jpg": {
+                    "file": "f_2774.jpg",
+                    "timestamp": 2774.0,
+                    "time": "46:14",
+                    "text": "黑板推导：$$q'' = -k \\frac{\\partial T}{\\partial r}$$",
+                }
+            },
+        }),
+        "utf-8",
+    )
+
+    monkeypatch.setattr("pku_sync.panel.note_images._visual_score", lambda p: 5.0)
+    monkeypatch.setattr("pku_sync.panel.note_images._saved_visual_windows", lambda j, m: [])
+    monkeypatch.setattr("pku_sync.panel.note_images._is_useless_visual_frame", lambda *a, **k: False)
+    monkeypatch.setattr("pku_sync.board_ocr.is_blackboard_frame", lambda *a, **k: True)
+    monkeypatch.setattr("pku_sync.board_ocr.find_static_leftover_boards", lambda *a, **k: set())
+    monkeypatch.setattr("pku_sync.panel.note_images._board_panel_signature", lambda *a, **k: None)
+    monkeypatch.setattr("pku_sync.panel.note_images._frame_content_signature", lambda p: (p.name,))
+    monkeypatch.setattr("pku_sync.panel.note_images._are_near_duplicate_frames", lambda a, b: a == b)
+    monkeypatch.setattr("pku_sync.panel.note_images._load_small_frame", lambda p: None)
+
+    md = (
+        "# 课程\n\n"
+        "## 定热流与定壁温 [45:45–66:58]\n\n"
+        "### 定热流条件\n\n" + ("公式一推导。" * 30) + "\n\n"
+        "### 期中考试安排\n\n" + ("考试安排说明。" * 30) + "\n"
+    )
+    job = SimpleNamespace(directory=tmp_path, course_dir=tmp_path.parent)
+    vis = build_note_visual_sections(job, "c1", "r1", md)
+    assert vis is not None and len(vis) == 2
+    # 47:10 is 56s from 46:14 so it may borrow the cached board note;
+    # 55:14 is 540s away (and the note is already used) so it must NOT duplicate it.
+    assert "黑板推导" in vis[0]["board_note"]
+    assert vis[1]["board_note"] != vis[0]["board_note"]
+    assert "黑板推导" not in vis[1]["board_note"]
+
+
+def test_pdf_export_renders_board_note_latex_without_raw_commands():
+    import io
+    import numpy as np
+    import cv2
+    from pypdf import PdfReader
+    from pku_sync.panel.pdf_export import NotePdfSection, _clean_math, build_watermarked_notes_pdf
+
+    cleaned = _clean_math(
+        r"公式：$f = \dfrac{4\tau_w}{\frac{1}{2}\rho V^2}$, $u = 2u_{\text{avg}}\left[1-\left(\frac{r}{R}\right)^2\right]\quad$"
+    )
+    for leaked in ("dfrac", "left[", "right]", "quad", "\\"):
+        assert leaked not in cleaned
+
+    ok, buf = cv2.imencode(".jpg", np.full((120, 200, 3), 230, dtype=np.uint8))
+    assert ok
+    jpg_bytes = buf.tobytes()
+
+    board_note = (
+        "黑板右四栏公式：\n"
+        "- 管道摩擦因子定义：$ f = \\dfrac{4\\tau_w}{\\frac{1}{2}\\rho V^2} $\n"
+        "- 速度分布：$ u = 2u_{\\text{avg}}\\left[1-\\left(\\frac{r}{R}\\right)^2\\right] $\n"
+        "$$\n\\bar{f} = \\bar{\\phi} + \\tilde{f}, \\quad \\left.\\frac{\\partial T}{\\partial r}\\right|_{r=r_0} = -\\frac{q''}{k}\n$$"
+    )
+    sec = NotePdfSection(
+        course_title="测试课程",
+        doc_title="第1节",
+        markdown="# 测试\n\n## 第一节 [00:00–10:00]\n\n正文内容。\n",
+        images=[("keyframes/frame_0001.jpg", jpg_bytes)],
+        visual_sections=[{
+            "heading": "第一节 [00:00–10:00]",
+            "timestamp": 60.0,
+            "time": "01:00",
+            "frame_url": "/frames/frame_0001.jpg",
+            "frame_caption": "课堂板书特写 · 01:00",
+            "is_blackboard": True,
+            "board_note": board_note,
+        }],
+    )
+    pdf_bytes = build_watermarked_notes_pdf([sec])
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
+    assert "管道摩擦因子定义" in extracted
+    for leaked in ("dfrac", "left[", "right]", "left(", "right)", "quad", "\\frac", "\\tau"):
+        assert leaked not in extracted, f"Leaked raw LaTeX token {leaked!r} in PDF text:\n{extracted}"
+
+

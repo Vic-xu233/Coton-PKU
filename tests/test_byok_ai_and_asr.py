@@ -88,7 +88,7 @@ def test_model_presets_and_readiness_flags():
     assert ai_provider.is_asr_configured(ollama) is True
     asr_cfg = ai_provider.resolve_asr_config(ollama)
     assert asr_cfg["backend"] == "dashscope"
-    assert asr_cfg["model"] == "qwen3-asr-flash"
+    assert asr_cfg["model"] == "qwen-audio-3.1-asr-flash"
 
 
 def test_test_connection_mocked_for_llm_vision_and_asr(monkeypatch):

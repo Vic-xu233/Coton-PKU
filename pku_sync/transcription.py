@@ -9,6 +9,7 @@ streaming lectures without saving video files to disk.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fractions import Fraction
 from functools import partial
@@ -19,6 +20,7 @@ import logging
 import os
 import re
 import tempfile
+import uuid
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -595,13 +597,193 @@ def _upload_openai(
     }
 
 
+_DASHSCOPE_NATIVE_ASR_PREFIXES = ("qwen-audio-3.", "fun-asr-")
+
+
+def _dashscope_native_endpoint(base_url: str) -> str:
+    clean = str(base_url or "").strip().rstrip("/")
+    if "/services/aigc/multimodal-generation/generation" in clean:
+        return clean
+    for suffix in ("/compatible-mode/v1", "/compatible-mode"):
+        if clean.endswith(suffix):
+            clean = clean[: -len(suffix)].rstrip("/")
+            break
+    if not clean:
+        clean = "https://dashscope.aliyuncs.com"
+    return f"{clean}/api/v1/services/aigc/multimodal-generation/generation"
+
+
+def _dashscope_uses_native_api(model: str) -> bool:
+    low = str(model or "").strip().lower()
+    return any(low.startswith(prefix) for prefix in _DASHSCOPE_NATIVE_ASR_PREFIXES)
+
+
+def _segments_from_dashscope_words(
+    words: list, fallback_text: str, duration: float
+) -> list[dict]:
+    """Group DashScope word-level millisecond timestamps into sentence segments."""
+    if not isinstance(words, list) or not words:
+        return _segments_from_plain_text(fallback_text, duration)
+
+    sentence_end_chars = frozenset("。！？.!?")
+    segments: list[dict] = []
+    buf: list[str] = []
+    seg_start: float | None = None
+    seg_end: float = 0.0
+
+    def _flush() -> None:
+        nonlocal buf, seg_start
+        text = _to_simplified("".join(buf).strip())
+        if text and seg_start is not None:
+            segments.append(
+                {
+                    "start": round(seg_start, 2),
+                    "end": round(max(seg_end, seg_start + 0.05), 2),
+                    "text": text,
+                }
+            )
+        buf = []
+        seg_start = None
+
+    for item in words:
+        if not isinstance(item, dict):
+            continue
+        piece = str(item.get("text") or "") + str(item.get("punctuation") or "")
+        if not piece:
+            continue
+        begin_ms = item.get("begin_time")
+        end_ms = item.get("end_time")
+        w_start = float(begin_ms) / 1000.0 if isinstance(begin_ms, (int, float)) else seg_end
+        w_end = float(end_ms) / 1000.0 if isinstance(end_ms, (int, float)) else w_start
+        if seg_start is None:
+            seg_start = w_start
+        seg_end = max(seg_end, w_end)
+        buf.append(piece)
+        stripped = piece.rstrip()
+        if (stripped and stripped[-1] in sentence_end_chars) or (seg_end - seg_start >= 15.0):
+            _flush()
+    _flush()
+
+    if segments:
+        return segments
+    return _segments_from_plain_text(fallback_text, duration)
+
+
+def _upload_dashscope_native(
+    base_url: str,
+    api_key: str,
+    model: str,
+    audio: Path | MemoryAudioPart,
+) -> dict:
+    """POST one audio chunk to DashScope native multimodal-generation ASR API (e.g. qwen-audio-3.1-asr-flash)."""
+    import httpx
+    from .ai_provider import _extract_message_content
+    from .network import dead_loopback_proxy
+
+    endpoint = _dashscope_native_endpoint(base_url)
+    headers = {
+        "Content-Type": "application/json",
+        "X-DashScope-SSE": "disable",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    audio_bytes = _read_audio_bytes(audio)
+    encoded = base64.b64encode(audio_bytes).decode("ascii")
+    is_wav = Path(audio.name).suffix.lower() == ".wav"
+    mime = "audio/wav" if is_wav else "audio/mp4"
+    audio_fmt = "wav" if is_wav else "m4a"
+    body: dict = {
+        "model": model,
+        "input": {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": f"data:{mime};base64,{encoded}"},
+                        }
+                    ],
+                }
+            ]
+        },
+        "parameters": {
+            "format": audio_fmt,
+            "sample_rate": _AUDIO_RATE,
+        },
+    }
+
+    trust_env = not dead_loopback_proxy()
+    response = None
+    for attempt in (1, 2, 3):
+        try:
+            with httpx.Client(timeout=300.0, trust_env=trust_env) as client:
+                response = client.post(endpoint, headers=headers, json=body)
+            if response.status_code in _RETRYABLE_STATUS and attempt < 3:
+                time.sleep(_RETRY_DELAY * attempt)
+                continue
+            break
+        except httpx.TransportError as exc:
+            if attempt == 3:
+                raise RuntimeError(f"百炼 ASR 连接失败（{type(exc).__name__}）：{_detail(exc)}") from exc
+            time.sleep(_RETRY_DELAY * attempt)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"百炼 ASR 请求失败：{_detail(exc)}") from exc
+
+    if response is None:
+        raise RuntimeError("百炼 ASR 未返回响应。")
+    if response.status_code in (401, 403):
+        raise RuntimeError(
+            f"百炼 DashScope API Key 无效或无权限（HTTP {response.status_code}），请在「模型配置」中检查。"
+        )
+    if response.status_code == 400 and "ASR_RESPONSE_HAVE_NO_WORDS" in (response.text or ""):
+        return {"language": "zh", "segments": []}
+    if response.status_code != 200:
+        snippet = (response.text or "").strip().replace("\n", " ")[:200]
+        raise RuntimeError(f"百炼 ASR 转写失败（HTTP {response.status_code}）：{snippet}")
+
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("百炼 ASR 返回非 JSON 响应。") from exc
+
+    output = payload.get("output") if isinstance(payload, dict) else None
+    if not isinstance(output, dict):
+        raise RuntimeError("百炼 ASR 返回缺少 output。")
+
+    nested = output.get("output") if isinstance(output.get("output"), dict) else {}
+    sentence = output.get("sentence") if isinstance(output.get("sentence"), dict) else None
+    if sentence is None and isinstance(nested.get("sentence"), dict):
+        sentence = nested.get("sentence")
+
+    words = sentence.get("words") if isinstance(sentence, dict) else None
+    text = (
+        str(output.get("text") or "").strip()
+        or str(nested.get("text") or "").strip()
+        or (str(sentence.get("text") or "").strip() if isinstance(sentence, dict) else "")
+    )
+    if not text and isinstance(output.get("choices"), list) and output["choices"]:
+        text = _extract_message_content((output["choices"][0] or {}).get("message") or {})
+
+    dur = _part_duration(audio)
+    segments = _segments_from_dashscope_words(words or [], text, dur)
+    return {
+        "language": "zh",
+        "segments": segments,
+    }
+
+
 def _upload_dashscope(
     base_url: str,
     api_key: str,
     model: str,
     audio: Path | MemoryAudioPart,
 ) -> dict:
-    """POST one audio chunk to DashScope compatible-mode ``/chat/completions`` with ``input_audio``."""
+    """POST one audio chunk to DashScope ASR (auto-routing native 3.1/3.0 vs compatible-mode)."""
+    if _dashscope_uses_native_api(model):
+        return _upload_dashscope_native(base_url, api_key, model, audio)
+
     import httpx
     from .ai_provider import _extract_message_content
     from .network import dead_loopback_proxy
@@ -653,6 +835,10 @@ def _upload_dashscope(
 
     if response is None:
         raise RuntimeError("百炼 ASR 未返回响应。")
+    if response.status_code in (400, 404):
+        raw_err = response.text or ""
+        if "model_not_supported" in raw_err or "UNSUPPORTED_FORMAT" in raw_err:
+            return _upload_dashscope_native(base_url, api_key, model, audio)
     if response.status_code in (401, 403):
         raise RuntimeError(
             f"百炼 DashScope API Key 无效或无权限（HTTP {response.status_code}），请在「模型配置」中检查。"
@@ -708,6 +894,51 @@ def _rechunk_part_if_needed(
     return result or parts
 
 
+@contextmanager
+def _audio_workspace(prefix: str):
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+        directory = Path(tmp)
+        (directory / ".owner").write_text(str(os.getpid()), "ascii")
+        yield directory
+
+
+def cleanup_stale_audio() -> None:
+    """Recover abandoned workspaces, including pre-owner-marker versions."""
+    cutoff = time.time() - 24 * 3600
+    try:
+        entries = list(Path(tempfile.gettempdir()).iterdir())
+    except OSError:
+        return
+    for directory in entries:
+        if not re.fullmatch(r"pku-sync-(?:local-asr|audio)-[a-z0-9_]{8}", directory.name):
+            continue
+        try:
+            if directory.is_symlink() or not directory.is_dir() or directory.stat().st_mtime >= cutoff:
+                continue
+            files = list(directory.iterdir())
+            if any(p.is_symlink() or not p.is_file() or p.stat().st_mtime >= cutoff
+                   or not re.fullmatch(r"\.owner|audio\.m4a|part-\d+\.(?:m4a|json)(?:\.(?:[0-9a-f]{32}\.)?tmp)?", p.name)
+                   for p in files):
+                continue
+            owner = directory / ".owner"
+            if owner in files:
+                pid = int(owner.read_text("ascii"))
+                if pid <= 0 or pid == os.getpid():
+                    continue
+                if os.name == "posix":
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        continue
+            for file in files:
+                file.unlink()
+            directory.rmdir()
+        except (OSError, ValueError, OverflowError):
+            continue
+
+
 def _local_transcribe_parts(
     parts: list[tuple[MemoryAudioPart | Path, float]],
     target: Path,
@@ -728,8 +959,7 @@ def _local_transcribe_parts(
         progress(0, len(parts), "audio_parts", 0)
     merged: list[dict] = []
     language = "zh"
-    with tempfile.TemporaryDirectory(prefix="pku-sync-local-asr-") as tmp:
-        tmp_dir = Path(tmp)
+    with _audio_workspace("pku-sync-local-asr-") as tmp_dir:
         for index, (item, offset) in enumerate(parts):
             if isinstance(item, MemoryAudioPart):
                 chunk_file = tmp_dir / f"part-{index:04d}.m4a"
@@ -825,6 +1055,7 @@ def transcribe_memory_parts(
         }
     else:
         video_ref = video if video is not None else (target.parent / "video.mp4")
+        signature = _part_cache_signature(parts, video_ref, stream_signature)
         payload = _transcribe_parts(
             parts,
             base_url,
@@ -835,12 +1066,14 @@ def transcribe_memory_parts(
             uploader=lambda _url, _token, part: uploader(part),
             stream_signature=stream_signature,
             settings=settings,
+            signature=signature,
         )
-        _clear_part_cache(video_ref, target, len(parts), stream_signature=stream_signature)
 
     payload = dict(payload)
     payload["elapsed"] = round(time.perf_counter() - started, 1)
     _atomic_json(target, payload)
+    if len(parts) > 1:
+        _clear_part_cache(target, signature, len(parts))
     return payload
 
 
@@ -877,7 +1110,7 @@ def transcribe_cloud(
             elapsed_start=started,
         )
 
-    with tempfile.TemporaryDirectory(prefix="pku-sync-audio-") as tmp:
+    with _audio_workspace("pku-sync-audio-") as tmp:
         if _audio_duration(video) > chunk_seconds:
             parts = _extract_audio_parts(video, Path(tmp), chunk_seconds, progress=progress)
         else:
@@ -896,9 +1129,12 @@ def transcribe_cloud(
 
 def _atomic_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=1), "utf-8")
-    temporary.replace(path)
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=1), "utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _split_audio(audio: Path, directory: Path, chunk_seconds: int) -> list[tuple[Path, float]]:
@@ -949,8 +1185,9 @@ def _transcribe_parts(
     *,
     stream_signature: str = "",
     settings: "Settings | None" = None,
+    signature: str = "",
 ) -> dict:
-    signature = _part_cache_signature(parts, video, stream_signature=stream_signature)
+    signature = signature or _part_cache_signature(parts, video, stream_signature=stream_signature)
     cache = target.parent / ".transcription-parts"
     cache.mkdir(parents=True, exist_ok=True)
     replies: list[dict | None] = [None] * len(parts)
@@ -1009,17 +1246,19 @@ def _transcribe_parts(
     }
 
 
-def _clear_part_cache(
-    video: Path, target: Path, count: int, *, stream_signature: str = ""
-) -> None:
+def _clear_part_cache(target: Path, signature: str, count: int) -> None:
     cache = target.parent / ".transcription-parts"
-    if stream_signature or (video is not None and video.exists()):
-        signature = _part_cache_signature([], video, stream_signature=stream_signature)
-        for index in range(count):
+    if cache.is_symlink():
+        return
+    for index in range(count):
+        try:
             (cache / f"{signature}-{index:04d}.json").unlink(missing_ok=True)
-    elif cache.is_dir():
-        for item in cache.glob("*.json"):
-            item.unlink(missing_ok=True)
+        except OSError:
+            _LOGGER.debug("Cannot remove transcription checkpoint", exc_info=True)
+    try:
+        cache.rmdir()
+    except OSError:
+        pass  # Other jobs may still own checkpoints here.
 
 
 _DEFAULT_EXTRACT_AUDIO = _extract_audio

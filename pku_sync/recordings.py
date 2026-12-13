@@ -63,7 +63,10 @@ def list_recordings(client: httpx.Client, course_id: str) -> list[Recording]:
     )
     resp.raise_for_status()
     if (sum(label in resp.text for label in _HEADERS) < 2
-            and not re.search(r"暂无(?:录像|录播|视频)|没有(?:录像|录播|视频)", resp.text)):
+            and not re.search(
+                r"暂无(?:录像|录播|视频)|没有(?:录像|录播|视频)|(?:课堂实录|录播|录像)[^<]{0,12}(?:未开放|暂未开放|未开通)",
+                resp.text,
+            )):
         raise ValueError("教学网录像目录未返回完整页面，禁止作为空目录同步。")
     if re.search(r"(?:下一页|nextPage|paging_next)", resp.text, re.I):
         raise ValueError("教学网录像目录仍有分页，快照不完整。")

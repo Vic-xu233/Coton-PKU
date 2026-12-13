@@ -4,8 +4,6 @@ from __future__ import annotations
 import json
 import hashlib
 import math
-import os
-import shutil
 import re
 import uuid
 from pathlib import Path
@@ -319,13 +317,38 @@ def _board_panel_signature(path: Path) -> tuple | None:
         import cv2
         import numpy as np
 
-        left_m = float(np.mean(g[25:85, 10:150]))
-        right_m = float(np.mean(g[25:85, 165:310]))
-        roi = g[25:85, 165:310] if right_m < left_m else g[25:85, 10:150]
+        bg = cv2.medianBlur(g, 15)
+        band = bg[25:162, 10:310]
+        dark_mask = (band >= 18) & (band <= 145)
+        row_frac = np.mean(dark_mask, axis=1)
+        dark_rows = np.where(row_frac >= 0.20)[0]
+        if len(dark_rows) >= 12:
+            y0 = 25 + int(dark_rows[0])
+            y1 = 25 + int(dark_rows[-1]) + 1
+            # Trim 4px top/bottom to exclude metallic blackboard frame rails
+            if y1 - y0 >= 24:
+                y0 += 4
+                y1 -= 4
+            left_dark = float(np.mean((bg[y0:y1, 10:150] >= 18) & (bg[y0:y1, 10:150] <= 145)))
+            right_dark = float(np.mean((bg[y0:y1, 165:310] >= 18) & (bg[y0:y1, 165:310] <= 145)))
+            if left_dark >= 0.35 and right_dark >= 0.35:
+                side = "full"
+                roi = g[y0:y1, 10:310]
+            elif right_dark >= left_dark:
+                side = "right"
+                roi = g[y0:y1, 165:310]
+            else:
+                side = "left"
+                roi = g[y0:y1, 10:150]
+        else:
+            left_m = float(np.mean(g[25:85, 10:150]))
+            right_m = float(np.mean(g[25:85, 165:310]))
+            side = "right" if right_m < left_m else "left"
+            roi = g[25:85, 165:310] if side == "right" else g[25:85, 10:150]
         blur = cv2.GaussianBlur(roi, (15, 15), 0)
         chalk = np.clip(roi.astype(np.float32) - blur.astype(np.float32) - 10.0, 0.0, 255.0)
-        grid = cv2.resize(chalk, (28, 14), interpolation=cv2.INTER_AREA)
-        res = ("right" if right_m < left_m else "left", grid)
+        grid = cv2.resize(chalk, (32, 16), interpolation=cv2.INTER_AREA)
+        res = (side, grid)
         _BOARD_PANEL_SIG_CACHE[cache_key] = res
         return res
     except Exception:
@@ -342,11 +365,11 @@ def _are_same_board_panel(sig1: tuple | None, sig2: tuple | None) -> bool:
     c1, c2 = g1 > 2.0, g2 > 2.0
     union = float(np.sum(c1 | c2))
     if union <= 0.0:
-        return True
+        return False
     iou = float(np.sum(c1 & c2)) / union
     s1, s2 = float(np.std(g1)), float(np.std(g2))
     corr = float(np.corrcoef(g1.flatten(), g2.flatten())[0, 1]) if s1 > 1e-6 and s2 > 1e-6 else 0.0
-    return bool(iou >= 0.55 and corr >= 0.55)
+    return bool(iou >= 0.65 and corr >= 0.65)
 
 
 def _visual_score(path: Path) -> float:
@@ -901,174 +924,189 @@ def hydrate_tenant_job_from_shared(job) -> bool:
     return False
 
 
+MAX_RETAINED_KEYFRAMES = 16
+MAX_SPARE_KEYFRAMES = 6
+
+
+def has_pruned_keyframes(directory: Path) -> bool:
+    index = _visual_json(directory / "keyframes" / "index.json", {})
+    return isinstance(index, dict) and index.get("pruned_after_refine") is True
+
+
+def _published_note_files(directory):
+    paths = [p for p in directory.glob("*.md")
+             if p.name.startswith(("notes", "refined_notes", "refined-notes"))]
+    legacy = directory / "refined-notes.json"
+    if legacy.is_file():
+        paths.append(legacy)
+    return {p: p.stat().st_mtime_ns for p in paths}
+
+
+def _published_images(job, visuals, course_id, recording_id, markdown, note_files):
+    """Collect explicit links and the dynamically placed frames used in PDF exports."""
+    from urllib.parse import parse_qs, urlsplit
+
+    texts = [markdown]
+    placements = list(visuals)
+    for path in note_files:
+        text = path.read_text("utf-8")
+        texts.append(text)
+        if path.name in ("refined_notes.md", "refined-notes.md"):
+            has_time = bool(re.search(r"\[\d{1,2}:\d{2}", text))
+            if has_time or "![" not in text:
+                placements.extend(build_note_visual_sections(
+                    job, course_id, recording_id, text, fast_only=not has_time,
+                ) or [])
+
+    names = set()
+    slides = set()
+
+    def add_slide(url):
+        if "/slide-page?" in url:
+            qs = parse_qs(urlsplit(url.replace("&amp;", "&")).query)
+            title = qs["file"][0]
+            page = int(qs["page"][0])
+            slides.add(_slide_cache(job, title, page).name)
+
+    for item in placements:
+        add_slide(item.get("slide_url") or "")
+        for field in ("frame_file", "frame_url"):
+            value = item.get(field)
+            if value:
+                names.add(Path(unquote(value.split("?", 1)[0])).name)
+
+    for text in texts:
+        for url in re.findall(r'/slide-page\?[^)\s>"\x27]+', text):
+            add_slide(url)
+        rewritten = rewrite_note_markdown_images(job, course_id, recording_id, text)
+        for value in (text, rewritten):
+            decoded = unquote(value)
+            names.update(re.findall(r"frame_\d+_\d+m\d+s\.jpg", decoded))
+            names.update(re.findall(r'/frames/([^)\s"\'?#]+)', decoded))
+            for url in re.findall(r"!\[[^\]]*\]\(\s*<?([^\s)>]+)", decoded):
+                names.add(Path(url.split("?", 1)[0].split("#", 1)[0]).name)
+    return names, slides
+
+
+def _prune_rendered_slides(job, slides):
+    """Only discard identifiable renderings that can be recreated from a local PDF."""
+    folder = job.directory / "keyframes" / "slides-cache"
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    for image in folder.glob("*.jpg"):
+        match = re.fullmatch(r"(.+)_p([1-9]\d*)", image.stem)
+        if not match or image.is_symlink() or image.stem in slides:
+            continue
+        source = _local_material(job, match[1])
+        if source and source.suffix.lower() == ".pdf" and source.is_file():
+            image.unlink(missing_ok=True)
+
+
+def _spare_frames(folder, rows, referenced, candidates, limit):
+    """Prefer legible boards and annotated or formula-rich OCR candidates."""
+    if limit <= 0:
+        return set()
+    hints = {}
+    for entry in candidates:
+        url = entry.get("file") or entry.get("url") or ""
+        if "/slide-page?" not in url:
+            hints[Path(unquote(url.split("?", 1)[0])).name] = entry
+
+    ranked = []
+    for row in rows:
+        name = row["file"]
+        if name in referenced or (hints and name not in hints):
+            continue
+        hint = hints.get(name, {})
+        score = _visual_score(folder / name)
+        if score <= 0.25:
+            continue
+        board = bool(row.get("board") or hint.get("kind") == "board")
+        text = str(hint.get("content") or hint.get("slide_content") or "")
+        annotated = bool(re.search(r"批注|手写|公式|图表|[=∫∂∑]|\\frac", text))
+        ranked.append((board, annotated, score, name))
+
+    signatures = [_frame_content_signature(folder / name) for name in sorted(referenced)]
+    kept = set()
+    for _, _, _, name in sorted(ranked, reverse=True):
+        sig = _frame_content_signature(folder / name)
+        if sig is None or any(_are_near_duplicate_frames(sig, other) for other in signatures):
+            continue
+        kept.add(name)
+        signatures.append(sig)
+        if len(kept) == limit:
+            break
+    return kept
+
+
 def prune_unreferenced_keyframes(
-    job, visuals: list[dict] | None, markdown: str, *, max_keep: int = 48
+    job, visuals: list[dict] | None, markdown: str, *, course_id: str, recording_id: str,
+    candidates: list[dict], max_keep: int = MAX_RETAINED_KEYFRAMES,
 ) -> int:
-    """Prune unreferenced redundant keyframes after processing while keeping cache consistency."""
-    if not visuals or max_keep < 1:
-        return 0
+    """Commit a reduced index before unlinking any locally generated frames."""
+    from ..note_editor import write_json
+
     folder = job.directory / "keyframes"
-    if not folder.is_dir():
-        return 0
-
-    image_files = sorted(
-        p for p in folder.iterdir()
-        if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES
-    )
-    existing_names = {p.name for p in image_files}
-    thumbs_dir = folder / ".thumbs"
-    if len(image_files) <= max_keep:
-        shutil.rmtree(thumbs_dir, ignore_errors=True)
-        return 0
-
-    keep_names: set[str] = set()
-
-    def _add_name(candidate: str) -> None:
-        raw = str(candidate or "").strip()
-        if not raw:
-            return
-        name = Path(unquote(raw.split("?", 1)[0].split("#", 1)[0])).name
-        if name in existing_names:
-            keep_names.add(name)
-
-    for item in visuals:
-        if not isinstance(item, dict):
-            continue
-        _add_name(item.get("frame_file") or "")
-        f_url = str(item.get("frame_url") or "")
-        if "/frames/" in f_url:
-            _add_name(f_url.split("/frames/", 1)[1])
-
-    texts_to_scan = [markdown or ""]
-    for note_path in (
-        job.directory / "notes.md",
-        job.directory / "refined-notes.md",
-        job.directory / "refined-notes.json",
-    ):
-        if note_path.is_file():
-            try:
-                texts_to_scan.append(note_path.read_text("utf-8", errors="ignore"))
-            except OSError:
-                pass
-    for txt in texts_to_scan:
-        if not txt:
-            continue
-        for match in re.findall(r'/frames/([^)\s"\'?#]+)', txt):
-            _add_name(match)
-        for _, url in re.findall(r"!\[([^\]]*)\]\(([^\s)]+)\)", txt):
-            _add_name(url)
-
-    def _collect_json_refs(obj: Any) -> None:
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                if isinstance(k, str) and k in existing_names:
-                    keep_names.add(k)
-                if k in ("file", "frame_file", "filename", "path", "frame_url") and isinstance(v, str):
-                    if "/frames/" in v:
-                        _add_name(v.split("/frames/", 1)[1])
-                    else:
-                        _add_name(v)
-                else:
-                    _collect_json_refs(v)
-        elif isinstance(obj, list):
-            for entry in obj:
-                _collect_json_refs(entry)
-
-    for json_path in (
-        job.directory / "board-notes.json",
-        folder / "board-notes.json",
-        folder / "keyframe-matches.json",
-        folder / "slide-alignment.json",
-    ):
-        if json_path.is_file():
-            _collect_json_refs(_visual_json(json_path, None))
-
-    if not keep_names:
-        return 0
-
     index_path = folder / "index.json"
-    raw_index = _visual_json(index_path, None) if index_path.is_file() else None
-    ordered_names: list[str] = []
-    seen_ordered: set[str] = set()
-    if raw_index is not None:
-        rows = _visual_rows(raw_index, "keyframes")
-        timed_rows: list[tuple[float, str]] = []
-        for idx, row in enumerate(rows):
-            fname = str(row.get("file") or row.get("frame_file") or "").strip()
-            if fname in existing_names and fname not in seen_ordered:
-                seen_ordered.add(fname)
-                try:
-                    ts = float(row.get("timestamp", idx))
-                except (TypeError, ValueError):
-                    ts = float(idx)
-                timed_rows.append((ts, fname))
-        timed_rows.sort(key=lambda pair: (pair[0], pair[1]))
-        ordered_names = [pair[1] for pair in timed_rows]
-    for p in image_files:
-        if p.name not in seen_ordered:
-            ordered_names.append(p.name)
+    if (visuals is None or max_keep < 1 or folder.is_symlink() or index_path.is_symlink()
+            or not index_path.is_file() or _shared_seed_recording_dir(job) is not None):
+        return 0
+    snapshot = index_path.read_bytes()
+    index = json.loads(snapshot)
+    rows = index.get("keyframes") if isinstance(index, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return 0
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("file"), str):
+            return 0
+        name = row["file"]
+        if (not re.fullmatch(r"frame_\d+_\d+m\d+s\.jpg", name)
+                or (folder / name).is_symlink() or not (folder / name).is_file()):
+            return 0
 
-    remaining = [name for name in ordered_names if name not in keep_names]
-    slots_left = max_keep - len(keep_names)
-    if slots_left > 0 and remaining:
-        if len(remaining) <= slots_left:
-            keep_names.update(remaining)
-        else:
-            step = len(remaining) / float(slots_left)
-            for i in range(slots_left):
-                pick_idx = min(len(remaining) - 1, int(i * step + step * 0.5))
-                keep_names.add(remaining[pick_idx])
+    all_names = {row["file"] for row in rows}
+    note_files = _published_note_files(job.directory)
+    referenced, slides = _published_images(job, visuals, course_id, recording_id, markdown, note_files)
+    referenced &= all_names
+    limit = min(MAX_SPARE_KEYFRAMES, max_keep - len(referenced))
+    keep = referenced | _spare_frames(folder, rows, referenced, candidates, limit)
+    discard = all_names - keep
+    if index_path.read_bytes() != snapshot or _published_note_files(job.directory) != note_files:
+        return 0
 
-    removed = 0
-    for p in image_files:
-        if p.name not in keep_names:
-            try:
-                p.unlink(missing_ok=True)
-                removed += 1
-            except OSError:
-                pass
+    if discard:
+        index["keyframes"] = [row for row in rows if row["file"] in keep]
+        index["pruned_after_refine"] = True
+        write_json(index_path, index)
 
-    shutil.rmtree(thumbs_dir, ignore_errors=True)
-
-    if removed > 0:
-        if raw_index is not None:
-            new_index = None
-            if isinstance(raw_index, list):
-                new_index = [
-                    r for r in raw_index
-                    if isinstance(r, dict) and str(r.get("file") or r.get("frame_file") or "") in keep_names
-                ]
-            elif isinstance(raw_index, dict) and isinstance(raw_index.get("keyframes"), list):
-                updated_rows = [
-                    r for r in raw_index["keyframes"]
-                    if isinstance(r, dict) and str(r.get("file") or r.get("frame_file") or "") in keep_names
-                ]
-                new_index = {**raw_index, "keyframes": updated_rows}
-            if new_index is not None:
-                tmp_idx = index_path.with_name(f".{index_path.name}.{uuid.uuid4().hex[:8]}.tmp")
-                try:
-                    tmp_idx.write_text(json.dumps(new_index, ensure_ascii=False, indent=1), encoding="utf-8")
-                    os.replace(tmp_idx, index_path)
-                except OSError:
-                    tmp_idx.unlink(missing_ok=True)
-
-        cache_file = folder / ".visual-sections-cache.json"
-        new_sig = _visual_cache_signature(job, markdown)
-        tmp_cache = cache_file.with_name(f".{cache_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+    # OCR text and slide timelines remain useful even without source JPEGs.
+    failed = set()
+    thumbs = folder / ".thumbs"
+    for name in discard:
         try:
-            tmp_cache.write_text(
-                json.dumps({"sig": new_sig, "visuals": visuals}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            os.replace(tmp_cache, cache_file)
+            (folder / name).unlink()
+        except FileNotFoundError:
+            pass
         except OSError:
-            tmp_cache.unlink(missing_ok=True)
+            failed.add(name)
+    if failed:
+        # Keep failed unlinks discoverable for the next refinement.
+        index["keyframes"] = [row for row in rows if row["file"] in keep or row["file"] in failed]
+        write_json(index_path, index)
+    if not thumbs.is_symlink() and thumbs.is_dir():
+        for thumb in thumbs.glob("*_w*.webp"):
+            if thumb.stem.rpartition("_w")[0] + ".jpg" in discard:
+                thumb.unlink(missing_ok=True)
 
-    return removed
+    _prune_rendered_slides(job, slides)
+    write_json(folder / ".visual-sections-cache.json", {
+        "sig": _visual_cache_signature(job, markdown), "visuals": visuals,
+    })
+    return len(discard - failed)
 
 
 def _visual_cache_signature(
-    job, markdown: str, prefix: str = "v6:", *, include_mtime: bool = False
+    job, markdown: str, prefix: str = "v7:", *, include_mtime: bool = False
 ) -> str:
     h = hashlib.sha256()
     h.update(prefix.encode("utf-8"))
@@ -1186,12 +1224,9 @@ def build_note_visual_sections(job, course_id: str, recording_key: str, markdown
                         sig_jobs.append(SimpleNamespace(directory=shared_rec_dir, course_dir=shared_rec_dir.parent.parent))
                     valid_sigs = {sig_key}
                     for sjob in sig_jobs:
-                        for prefix in ("v6:", "v5:", "v4:", "v3:"):
+                        for prefix in ("v7:",):
                             for mtime in (False, True):
                                 valid_sigs.add(_visual_cache_signature(sjob, markdown, prefix, include_mtime=mtime))
-                        valid_sigs.add(_visual_cache_signature(sjob, markdown, f"v2:{course_id}:{recording_key}:", include_mtime=True))
-                        if alt_rec_id:
-                            valid_sigs.add(_visual_cache_signature(sjob, markdown, f"v2:{course_id}:{alt_rec_id}:", include_mtime=True))
                 if cached_sig in valid_sigs and (cached_vis or not folder.is_dir() or not any(p.suffix.lower() in _IMAGE_SUFFIXES for p in folder.iterdir() if p.is_file())):
                     if cached_sig != sig_key:
                         try:
@@ -1282,6 +1317,9 @@ def build_note_visual_sections(job, course_id: str, recording_key: str, markdown
 
     section_bodies: dict[str, str] = {}
     parent_windows: dict[str, tuple[int, int]] = {}
+    sub_windows: dict[str, tuple[float, float]] = {}
+    l2_children: dict[str, list[str]] = {}
+    l2_windows: dict[str, tuple[int, int]] = {}
     l2_has_l3: set[str] = set()
     active_l2: str | None = None
     active_l2_window: tuple[int, int] | None = None
@@ -1301,14 +1339,36 @@ def build_note_visual_sections(job, course_id: str, recording_key: str, markdown
                 active_l2_window = (
                     (_seconds(m_win[1], m_win[2]), _seconds(m_win[3], m_win[4])) if m_win else None
                 )
+                if active_l2_window is not None:
+                    l2_windows[active_l2] = active_l2_window
             elif hashes == "###" and active_l2 is not None:
                 l2_has_l3.add(active_l2)
+                l2_children.setdefault(active_l2, []).append(head_text)
                 if active_l2_window is not None:
                     parent_windows[head_text] = active_l2_window
         elif current_head is not None:
             current_lines.append(raw_line)
     if current_head is not None:
         section_bodies[current_head] = "\n".join(current_lines)
+
+    # Partition each timed ## window proportionally across its ### children so
+    # sibling subsections advance monotonically instead of competing for the
+    # same highest-scoring frame out of chronological order.
+    for l2_head, children in l2_children.items():
+        pwin = l2_windows.get(l2_head)
+        if not pwin or len(children) <= 1:
+            continue
+        p_start, p_end = float(pwin[0]), float(pwin[1])
+        span = max(0.0, p_end - p_start)
+        if span <= 0.0:
+            continue
+        weights = [max(1, len((section_bodies.get(ch) or "").strip())) for ch in children]
+        total_w = float(sum(weights))
+        cursor = p_start
+        for idx_c, (ch, w) in enumerate(zip(children, weights)):
+            nxt = p_end if idx_c == len(children) - 1 else cursor + span * (w / total_w)
+            sub_windows[ch] = (cursor, nxt)
+            cursor = nxt
 
     if l2_has_l3:
         headings = [h for h in headings if h not in l2_has_l3]
@@ -1334,9 +1394,39 @@ def build_note_visual_sections(job, course_id: str, recording_key: str, markdown
     used_files: set[str] = set()
     used_sigs: list[tuple] = []
     used_board_sigs: list[tuple] = []
+    used_board_note_keys: set[str] = set()
+    used_board_note_texts: set[str] = set()
+    last_selected_ts: float = -1.0
 
     def _is_wide_board_frame(f: dict) -> bool:
         return bool(_is_useless_visual_frame(f["path"], is_board=False) and is_blackboard_frame(f["path"]))
+
+    def _filter_candidates(win_start: float, win_end: float, *, min_ts: float) -> list[dict]:
+        cands = [
+            f for f in frames
+            if win_start <= f["timestamp"] < win_end
+            and f["timestamp"] >= min_ts
+            and f["file"] not in used_files
+        ]
+        if used_board_sigs:
+            fresh_candidates = []
+            for f in cands:
+                if _is_wide_board_frame(f):
+                    bsig = _board_panel_signature(f["path"])
+                    if bsig is not None and any(_are_same_board_panel(bsig, ubs) for ubs in used_board_sigs):
+                        continue
+                fresh_candidates.append(f)
+            cands = fresh_candidates
+        inside_cands = [
+            f for f in cands
+            if not any(_are_near_duplicate_frames(content_sig(f), us) for us in used_sigs)
+        ]
+        if not inside_cands and cands:
+            inside_cands = [
+                f for f in cands
+                if not (used_sigs and _are_near_duplicate_frames(content_sig(f), used_sigs[-1]))
+            ] or cands
+        return inside_cands
 
     for i, heading in enumerate(headings):
         window = None
@@ -1351,32 +1441,19 @@ def build_note_visual_sections(job, course_id: str, recording_key: str, markdown
             if window is None and heading in parent_windows:
                 window = parent_windows[heading]
         if window:
-            candidates = [
-                f for f in frames
-                if window[0] <= f["timestamp"] < window[1] and f["file"] not in used_files
-            ]
-            if used_board_sigs:
-                fresh_candidates = []
-                for f in candidates:
-                    if _is_wide_board_frame(f):
-                        bsig = _board_panel_signature(f["path"])
-                        if bsig is not None and any(_are_same_board_panel(bsig, ubs) for ubs in used_board_sigs):
-                            continue
-                    fresh_candidates.append(f)
-                candidates = fresh_candidates
-            inside = [
-                f for f in candidates
-                if not any(_are_near_duplicate_frames(content_sig(f), us) for us in used_sigs)
-            ]
-            if not inside and candidates:
-                inside = [
-                    f for f in candidates
-                    if not (used_sigs and _are_near_duplicate_frames(content_sig(f), used_sigs[-1]))
-                ] or candidates
+            preferred = sub_windows.get(heading)
+            inside = (
+                _filter_candidates(preferred[0], preferred[1], min_ts=last_selected_ts)
+                if preferred is not None
+                else []
+            )
+            if not inside:
+                inside = _filter_candidates(window[0], window[1], min_ts=last_selected_ts)
             if not inside:
                 continue
             frame = max(inside, key=score) if len(inside) > 1 else inside[0]
             used_files.add(frame["file"])
+            last_selected_ts = max(last_selected_ts, float(frame["timestamp"]))
             sig = content_sig(frame)
             if sig is not None:
                 used_sigs.append(sig)
@@ -1453,28 +1530,44 @@ def build_note_visual_sections(job, course_id: str, recording_key: str, markdown
             bsig = _board_panel_signature(frame["path"])
             if bsig is not None:
                 used_board_sigs.append(bsig)
-        cached_entry = cached_board_notes.get(frame["file"])
+        cached_key = frame["file"] if isinstance(cached_board_notes.get(frame["file"]), dict) else ""
+        cached_entry = cached_board_notes.get(cached_key) if cached_key else None
+        if cached_key and cached_key in used_board_note_keys:
+            cached_entry = None
+            cached_key = ""
         if not isinstance(cached_entry, dict) and is_board and cached_board_notes:
             nearby_entries = []
-            for entry in cached_board_notes.values():
-                if not isinstance(entry, dict) or not str(entry.get("text") or "").strip():
+            for entry_key, entry in cached_board_notes.items():
+                if entry_key in used_board_note_keys:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                etext = str(entry.get("text") or "").strip()
+                if not etext or etext in used_board_note_texts:
                     continue
                 try:
                     ets = float(entry.get("timestamp", -1e9))
                 except (TypeError, ValueError):
                     continue
-                in_win = bool(window and window[0] <= ets < window[1])
-                if in_win or abs(ets - stamp) <= 90.0:
-                    nearby_entries.append((0 if in_win else 1, abs(ets - stamp), entry))
+                if abs(ets - stamp) <= 90.0:
+                    in_win = bool(window and window[0] <= ets < window[1])
+                    nearby_entries.append((0 if in_win else 1, abs(ets - stamp), entry_key, entry))
             if nearby_entries:
                 nearby_entries.sort(key=lambda item: (item[0], item[1]))
-                cached_entry = nearby_entries[0][2]
+                cached_key = nearby_entries[0][2]
+                cached_entry = nearby_entries[0][3]
         cached_text = str(cached_entry.get("text") or "").strip() if isinstance(cached_entry, dict) else ""
+        if cached_key and cached_text:
+            used_board_note_keys.add(cached_key)
+            used_board_note_texts.add(cached_text)
         board_note = str(frame.get("board_note") or cached_text or "").strip()
         if not board_note and is_board:
-            board_note = transcript_board_summary(
+            fallback_note = transcript_board_summary(
                 transcript, stamp, section_bodies.get(heading, ""), window=window
             )
+            if fallback_note and fallback_note not in used_board_note_texts:
+                board_note = fallback_note
+                used_board_note_texts.add(fallback_note)
         if is_board and not slide_url:
             caption = f"课堂板书特写 · {time}"
         elif has_tr_pip and not is_board:

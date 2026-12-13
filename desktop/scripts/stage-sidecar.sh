@@ -95,6 +95,16 @@ PYTHON_INSTALL="${PYTHON_INSTALL:-$SRC_TAURI/resources/python-install}"
 export UV_PYTHON_INSTALL_DIR="$PYTHON_INSTALL"
 mkdir -p "$PYTHON_INSTALL"
 uv python install 3.11 --install-dir "$PYTHON_INSTALL"
+if [[ "$RUNTIME" != /* || "$RUNTIME" == "/" || "$RUNTIME" == "$HOME" || "$RUNTIME" == "$REPO_ROOT" ]]; then
+  echo "Unsafe staging path: $RUNTIME" >&2
+  exit 1
+fi
+if [[ -e "$RUNTIME" && ! -L "$RUNTIME" && ! -f "$RUNTIME/.bundle-ok" &&
+      ! -f "$RUNTIME/.bundle-requirements.txt" && ! -f "$RUNTIME/.coton-staging" &&
+      ! -f "$RUNTIME/README.txt" && -n "$(ls -A "$RUNTIME")" ]]; then
+  echo "Unexpected contents in runtime staging directory: $RUNTIME" >&2
+  exit 1
+fi
 rm -rf "$RUNTIME"
 if [[ "$PLATFORM_LABEL" == "macOS" ]]; then
   # uv 0.6's relocatable venv still leaves an absolute `bin/python` symlink
@@ -107,6 +117,8 @@ if [[ "$PLATFORM_LABEL" == "macOS" ]]; then
     "$PYTHON_INSTALL"/*) ;;
     *) echo "managed Python resolved outside $PYTHON_INSTALL: $PYTHON_HOME" >&2; exit 1 ;;
   esac
+  mkdir -p "$RUNTIME"
+  touch "$RUNTIME/.coton-staging"
   /usr/bin/ditto --noextattr --noqtn "$PYTHON_HOME" "$RUNTIME"
 else
   uv venv "$RUNTIME" --python 3.11 --relocatable --clear --link-mode copy
@@ -126,8 +138,23 @@ if [[ "$PLATFORM_LABEL" == "macOS" ]]; then
 fi
 uv pip install "${INSTALL_ARGS[@]}" --require-hashes -r "$REQUIREMENTS"
 uv pip install "${INSTALL_ARGS[@]}" --no-deps "$WHEEL"
-"$RUNTIME/bin/python" -m pku_sync --help >/dev/null
+if [[ "$PLATFORM_LABEL" == "macOS" ]]; then
+  # Keep pip for on-demand, user-owned Whisper installs, even after pruning.
+  if ! "$RUNTIME/bin/python" -B -I -m pip --version >/dev/null 2>&1; then
+    uv pip install "${INSTALL_ARGS[@]}" --no-index --no-deps \
+      "$RUNTIME"/lib/python3.11/ensurepip/_bundled/pip-*.whl
+  fi
+  if [[ "${COTON_PRUNE_RUNTIME:-1}" == "1" ]]; then
+    "$RUNTIME/bin/python" -B -I "$SCRIPT_DIR/prune-macos-runtime.py" "$RUNTIME"
+  else
+    rm -f "$REQUIREMENTS"
+  fi
+  "$RUNTIME/bin/python" -B -I -m pip --version
+  "$RUNTIME/bin/python" -B -I -c 'import ssl, sqlite3, av, cv2, numpy, pypdfium2, fastapi, pku_sync.mac_whisper'
+fi
+"$RUNTIME/bin/python" -B -I -m pku_sync --help >/dev/null
 echo ok > "$RUNTIME/.bundle-ok"
+rm -f "$RUNTIME/.coton-staging"
 if [[ "$PLATFORM_LABEL" == "macOS" ]]; then
   if [[ -e "$RUNTIME_LINK" || -L "$RUNTIME_LINK" ]]; then
     rm -rf "$RUNTIME_LINK"

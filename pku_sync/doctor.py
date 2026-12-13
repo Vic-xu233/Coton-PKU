@@ -93,7 +93,16 @@ def check_models(s: Settings) -> Check:
 
 def check_local_asr(s: Settings) -> Check:
     if local_asr_available():
-        return ok("本地 Whisper", f"faster-whisper 已安装（默认 {s.whisper_model}）")
+        try:
+            from .whisper_runtime import resolve_whisper_runtime
+
+            rt = resolve_whisper_runtime(s)
+            return ok(
+                "本地 Whisper",
+                f"faster-whisper 已就绪（模型 {rt['model']} · {rt['requested_device']}→{rt['device']}/{rt['compute_type']}）",
+            )
+        except Exception as exc:
+            return warn("本地 Whisper", str(exc))
     return warn("本地 Whisper", "未安装 faster-whisper（仅使用本地离线转写时需要 `uv sync --extra local-asr`）")
 
 

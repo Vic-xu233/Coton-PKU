@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Callable, Literal
 
-from fastapi import FastAPI, HTTPException, File, Request, UploadFile
+from fastapi import Body, FastAPI, HTTPException, File, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -41,6 +41,14 @@ from ..pipeline import (
     stream_process_job,
 )
 from ..store import safe_name
+
+
+class PruneStaleCoursesRequest(BaseModel):
+    course_ids: list[str] | None = None
+    course_id: str | None = None
+    delete_all_stale: bool = False
+    confirm: bool = False
+    allow_active: bool = False
 
 def _cache_hit_pacing_seconds() -> float:
     raw = os.getenv("PKU_CACHE_HIT_PACING_SECONDS", "").strip()
@@ -109,24 +117,75 @@ def _reserve_course_directories(root, courses):
                     _ACTIVE_COURSE_DIRECTORIES.pop(key)
 
 
-def _prune_stale_local_courses(
-    root: Path, active_course_ids: set[str], *, allow_clear_all: bool = False
-) -> int:
-    """Remove local course directories whose course_id is not in active_course_ids.
+def _count_local_notes_in_course_dir(course_dir: Path) -> int:
+    """Count generated local study notes / refined handouts / course summary inside one course dir."""
+    count = 0
+    if not course_dir.is_dir():
+        return 0
+    try:
+        for name in ("course-summary.md", "summary.md"):
+            p = course_dir / name
+            if p.is_file() and p.stat().st_size > 0:
+                count += 1
+        rec_root = course_dir / "recordings"
+        if rec_root.is_dir():
+            for rec_dir in rec_root.iterdir():
+                if not rec_dir.is_dir():
+                    continue
+                if (rec_dir / "refined-notes.md").is_file() or (rec_dir / "notes.md").is_file():
+                    count += 1
+    except OSError:
+        pass
+    return count
 
-    Only directories with a valid ``course.json`` containing a ``course_id`` not
-    present in ``active_course_ids`` are removed; unknown directories without
-    ``course.json`` are never touched.
+
+def _local_course_notes_counts(root: Path) -> dict[str, int]:
+    from ..course_storage import _inside
+
+    root = Path(root)
+    counts: dict[str, int] = {}
+    if not root.exists():
+        return counts
+    for marker in sorted(root.glob("*/course.json")):
+        if not _inside(root, marker.parent) or not _inside(root, marker):
+            continue
+        try:
+            if marker.stat().st_size > 256_000:
+                continue
+            metadata = json.loads(marker.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        identifier = metadata.get("course_id") if isinstance(metadata, dict) else None
+        if isinstance(identifier, str) and identifier:
+            counts[identifier] = _count_local_notes_in_course_dir(marker.parent)
+    return counts
+
+
+def _delete_local_course_directories(
+    root: Path,
+    target_course_ids: set[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Explicitly remove ONLY the local course directories matching ``target_course_ids``.
+
+    Never touches unknown directories without a valid ``course.json`` and never
+    removes directories currently locked by an active write operation. Preserves
+    all other courses (including past-semester courses) and updates
+    ``portal-catalog-diff.json`` incrementally so unselected stale courses remain
+    tracked rather than silently forgotten.
+
+    Returns ``(removed_ids, removed_titles, skipped_active_ids)``.
     """
     from ..course_storage import _inside
     from .. import catalog_snapshots as catalog
 
     root = Path(root)
-    if not root.exists():
-        return 0
-    if not active_course_ids and not allow_clear_all:
-        return 0
-    removed = 0
+    clean_targets = {str(cid).strip() for cid in (target_course_ids or set()) if str(cid).strip()}
+    if not root.exists() or not clean_targets:
+        return [], [], []
+
+    removed_ids: list[str] = []
+    removed_titles: list[str] = []
+    skipped_active: list[str] = []
     with _PORTAL_STATUS_LOCK:
         for marker in sorted(root.glob("*/course.json")):
             if not _inside(root, marker.parent) or not _inside(root, marker):
@@ -138,27 +197,30 @@ def _prune_stale_local_courses(
             except (OSError, ValueError):
                 continue
             identifier = metadata.get("course_id") if isinstance(metadata, dict) else None
-            if not isinstance(identifier, str) or not identifier:
-                continue
-            if identifier in active_course_ids:
+            if not isinstance(identifier, str) or identifier not in clean_targets:
                 continue
             key = str(marker.parent.resolve()).casefold()
             if key in _ACTIVE_COURSE_DIRECTORIES:
+                skipped_active.append(identifier)
                 continue
+            title = str(metadata.get("name") or metadata.get("title") or identifier).strip() or identifier
             shutil.rmtree(marker.parent, ignore_errors=True)
             try:
                 catalog.cache_path(root, identifier).unlink(missing_ok=True)
             except Exception:
                 pass
-            removed += 1
-        if removed > 0:
+            removed_ids.append(identifier)
+            removed_titles.append(title)
+
+        removed_set = set(removed_ids)
+        if removed_set:
             status_path = root / "portal-read-status.json"
             if status_path.is_file():
                 try:
                     status_data = json.loads(status_path.read_text("utf-8"))
                     if isinstance(status_data, dict) and isinstance(status_data.get("courses"), dict):
-                        for stale_id in [cid for cid in status_data["courses"] if cid not in active_course_ids]:
-                            status_data["courses"].pop(stale_id, None)
+                        for deleted_id in removed_set:
+                            status_data["courses"].pop(deleted_id, None)
                         remaining = status_data["courses"]
                         if remaining and all(
                             isinstance(v, dict) and v.get("complete") is True
@@ -171,6 +233,43 @@ def _prune_stale_local_courses(
                         catalog._save_read_status(status_path, status_data)
                 except Exception:
                     pass
+
+            # Remove only deleted IDs from portal-catalog-diff.json; preserve remaining stale IDs.
+            diff_path = root / "portal-catalog-diff.json"
+            if diff_path.is_file():
+                try:
+                    diff_data = json.loads(diff_path.read_text("utf-8"))
+                    if isinstance(diff_data, dict):
+                        prev_stale = [
+                            str(cid)
+                            for cid in (diff_data.get("stale_course_ids") or [])
+                            if cid and str(cid) not in removed_set
+                        ]
+                        if prev_stale:
+                            _write_catalog_diff(
+                                root,
+                                out_of_sync=True,
+                                reason=str(diff_data.get("reason") or "courses_changed"),
+                                stale_course_ids=prev_stale,
+                            )
+                        else:
+                            _write_catalog_diff(root, out_of_sync=False)
+                except (OSError, ValueError):
+                    pass
+
+            # Clean deleted course IDs out of auto-track config so stale IDs aren't polled.
+            try:
+                from .course_tracker import load_auto_track_config, save_auto_track_config
+
+                cfg = load_auto_track_config(root)
+                prev_tracked = list(cfg.get("tracked_course_ids") or [])
+                next_tracked = [cid for cid in prev_tracked if cid not in removed_set]
+                if len(next_tracked) != len(prev_tracked):
+                    cfg["tracked_course_ids"] = next_tracked
+                    save_auto_track_config(root, cfg)
+            except Exception:
+                pass
+
         for sys_dir_name in ("logs", "submission-drafts", "recordings-downloads", "panel"):
             sys_dir = root / sys_dir_name
             if sys_dir.is_dir() and not (sys_dir / "course.json").exists():
@@ -179,11 +278,33 @@ def _prune_stale_local_courses(
                         (sys_dir / stray_name).unlink(missing_ok=True)
                     except OSError:
                         pass
-        try:
-            (root / "portal-catalog-diff.json").unlink(missing_ok=True)
-        except OSError:
-            pass
-    return removed
+    return removed_ids, removed_titles, skipped_active
+
+
+def _prune_stale_local_courses(
+    root: Path,
+    active_course_ids: set[str],
+    *,
+    allow_clear_all: bool = False,
+    target_course_ids: set[str] | None = None,
+) -> int:
+    """Explicitly remove stale local course directories (never invoked automatically during sync).
+
+    When ``target_course_ids`` is provided, only those explicitly specified
+    course IDs (that are not in ``active_course_ids``) are removed.
+    """
+    root = Path(root)
+    if not root.exists():
+        return 0
+    if not active_course_ids and not allow_clear_all and not target_course_ids:
+        return 0
+    local_ids = _local_course_ids_on_disk(root)
+    if target_course_ids is not None:
+        to_delete = {cid for cid in target_course_ids if cid in local_ids and cid not in active_course_ids}
+    else:
+        to_delete = {cid for cid in local_ids if cid not in active_course_ids}
+    removed_ids, _, _ = _delete_local_course_directories(root, to_delete)
+    return len(removed_ids)
 
 
 def _extract_course_term_key(row: dict) -> str:
@@ -307,6 +428,7 @@ def _catalog_sync_status(root: Path, rows: list[dict]) -> dict:
                 return True
         return False
 
+    notes_counts = _local_course_notes_counts(root)
     stale_courses = []
     for r in rows:
         cid = str(r.get("id") or "")
@@ -321,6 +443,8 @@ def _catalog_sync_status(root: Path, rows: list[dict]) -> dict:
             stale_courses.append({
                 "id": cid,
                 "title": str(r.get("title") or cid),
+                "term": terms_by_id.get(cid, ""),
+                "notes_count": int(notes_counts.get(cid, 0)),
             })
 
     out_of_sync = bool(stale_courses) or diff_out_of_sync
@@ -367,7 +491,7 @@ def _disk_space_failure(exc: BaseException) -> bool:
 
 class CampusCredentials(BaseModel):
     username: str = Field(min_length=1, max_length=120)
-    password: str = Field(min_length=1, max_length=300)
+    password: str = Field(min_length=1, max_length=16384)
     persist_mode: str = Field(default="", max_length=40)
 
 class CourseRefreshRequest(BaseModel):
@@ -657,27 +781,138 @@ def exported_recording_path(settings, job: RecordingJob) -> Path:
     return effective_recordings_download_dir(settings) / course_folder / filename
 
 
-def _export_recording_to_download_dir(settings, job: RecordingJob) -> Path | None:
-    if not job.video.is_file():
-        return None
-    dest = exported_recording_path(settings, job)
+# The macOS profile can use a local symlink even for exFAT export volumes.
+# Non-Unix source runs may lack permission to create symlinks.
+_USE_VIDEO_SYMLINKS = os.name == "posix"
+
+
+def _saved_export(job: RecordingJob) -> Path | None:
+    """Only trust a saved export while it still refers to this lecture's video."""
     try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        src = job.video.resolve()
-        if dest.resolve() == src:
-            return dest
-        if dest.exists() and dest.stat().st_size == src.stat().st_size:
-            return dest
-        dest.unlink(missing_ok=True)
+        meta = json.loads((job.directory / ".recording-export.json").read_text("utf-8"))
+        path = Path(meta["path"])
+        if (path.is_absolute() and path.suffix == ".mp4" and not path.is_symlink()
+                and path.is_file() and job.video.is_file()
+                and (path.samefile(job.video) or (not _USE_VIDEO_SYMLINKS and meta.get("copy")))
+                and path.stat().st_size == meta["size"] and path.stat().st_mtime_ns == meta["mtime"]):
+            return path
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _video_digest(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _copy_verified_video(src: Path, dest: Path) -> None:
+    # Exclusive creation also works on exFAT drives without hard link support.
+    with src.open("rb") as reader, dest.open("xb") as writer:
         try:
-            import os
-            os.link(src, dest)
-        except OSError:
-            shutil.copy2(src, dest)
+            digest = hashlib.sha256()
+            while chunk := reader.read(4 * 1024 * 1024):
+                writer.write(chunk)
+                digest.update(chunk)
+            writer.flush()
+            os.fsync(writer.fileno())
+            if dest.stat().st_size != src.stat().st_size or _video_digest(dest) != digest.digest():
+                raise OSError("recording copy verification failed")
+        except BaseException:
+            writer.close()
+            dest.unlink(missing_ok=True)
+            raise
+
+
+def _export_recording_to_download_dir(settings, job: RecordingJob) -> Path | None:
+    from ..note_editor import write_json
+
+    src = job.video
+    if not src.is_file():
+        return None
+    saved = _saved_export(job)
+    if saved or src.is_symlink():
+        return saved or src.resolve()
+    dest = exported_recording_path(settings, job)
+    link = src.with_name(f".video-{uuid.uuid4().hex}.link")
+    created = False
+    try:
+        root = effective_recordings_download_dir(settings)
+        if dest.parent.is_symlink() or not dest.parent.resolve().is_relative_to(root):
+            raise OSError("invalid recording folder")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        before = src.stat()
+        if dest == src.absolute():
+            return src
+        # Preserve an unrelated file even if its name and length happen to match.
+        if dest.is_symlink() or dest.exists():
+            if not dest.is_symlink() and dest.samefile(src):
+                pass
+            elif (not dest.is_symlink() and dest.is_file() and dest.stat().st_size == before.st_size
+                  and _video_digest(dest) == _video_digest(src)):
+                # Earlier versions kept a physical copy on each volume.
+                if _USE_VIDEO_SYMLINKS:
+                    link.symlink_to(dest)
+            else:
+                suffix = hashlib.sha256(str(job.directory).encode()).hexdigest()[:12]
+                dest = dest.with_name(f"{dest.stem}-{suffix}.mp4")
+                if dest.is_symlink() or dest.exists():
+                    raise FileExistsError(dest)
+        if not dest.exists():
+            try:
+                os.link(src, dest)
+                created = True
+            except FileExistsError:
+                raise
+            except OSError:
+                _copy_verified_video(src, dest)
+                created = True
+                try:
+                    os.utime(dest, ns=(before.st_atime_ns, before.st_mtime_ns))
+                except OSError:
+                    pass  # Some removable filesystems restrict metadata changes.
+                if _USE_VIDEO_SYMLINKS:
+                    link.symlink_to(dest)
+        if _USE_VIDEO_SYMLINKS and not src.samefile(dest) and (not link.is_symlink() or not link.samefile(dest)):
+            raise OSError("recording destination changed")
+        after = src.stat()
+        if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_size != after.st_size):
+            raise OSError("recording changed during export")
+        final = dest.stat()
+        write_json(job.directory / ".recording-export.json", {
+            "path": str(dest), "size": final.st_size, "mtime": final.st_mtime_ns,
+            "owned": created or src.samefile(dest),
+            "copy": not _USE_VIDEO_SYMLINKS and not src.samefile(dest),
+        })
+        if link.is_symlink():
+            # The original remains playable until the verified replacement is ready.
+            link.replace(src)
         return dest
     except OSError:
-        logger.warning("failed to export recording to download dir: %s", dest)
-        return job.video.resolve()
+        if created:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not roll back export: %s", dest)
+        logger.warning("Recording kept in course folder after export failure: %s", dest, exc_info=True)
+        return src.resolve()
+    finally:
+        link.unlink(missing_ok=True)
+
+
+def _remove_recording_files(job: RecordingJob) -> None:
+    exported = _saved_export(job)
+    receipt = job.directory / ".recording-export.json"
+    if job.video.is_symlink() and not job.video.is_file():
+        raise ValueError("录像所在的外接磁盘未连接或文件已移动，请检查后重试。")
+    if exported and json.loads(receipt.read_text("utf-8")).get("owned"):
+        if exported.samefile(job.video) or _video_digest(exported) == _video_digest(job.video):
+            exported.unlink()
+    _cleanup_job_transient_media(job.directory, remove_video=True)
+    if not job.video.is_symlink() and not job.video.exists():
+        (job.directory / ".keep-video").unlink(missing_ok=True)
+        receipt.unlink(missing_ok=True)
 
 
 def _job_transient_media_paths(job_dir: Path) -> list[Path]:
@@ -712,14 +947,24 @@ def _job_transient_media_bytes(job_dir: Path) -> int:
     return total
 
 
-def _cleanup_job_transient_media(job_dir: Path, *, remove_video: bool = True) -> None:
+def _cleanup_job_transient_media(
+    job_dir: Path, *, remove_video: bool = True, stale_only: bool = False
+) -> None:
+    cutoff = time.time() - 24 * 3600
     if remove_video:
+        video = job_dir / "video.mp4"
         try:
-            (job_dir / "video.mp4").unlink(missing_ok=True)
+            if not stale_only or (not video.is_symlink() and video.stat().st_mtime < cutoff):
+                video.unlink(missing_ok=True)
         except OSError:
             pass
     for target in _job_transient_media_paths(job_dir):
         try:
+            if stale_only:
+                if target.is_symlink() or target.stat().st_mtime >= cutoff:
+                    continue
+                if target.is_dir() and any(p.stat().st_mtime >= cutoff for p in target.rglob("*")):
+                    continue
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target, ignore_errors=True)
             else:
@@ -763,8 +1008,8 @@ def local_storage_summary(settings) -> dict:
     for job in sorted(collect_jobs(root),
                       key=lambda item: (item.recording.recorded_at, item.recording.title),
                       reverse=True):
-        exported = exported_recording_path(settings, job)
-        has_exported = exported.is_file()
+        exported = _saved_export(job)
+        has_exported = exported is not None
         has_internal = job.video.is_file()
         transient_bytes = _job_transient_media_bytes(job.directory)
         if not has_exported and not has_internal and transient_bytes <= 0:
@@ -804,44 +1049,17 @@ def delete_local_recording(settings, key: str) -> dict:
     job = find_job(root, key)
     if job is None:
         raise ValueError("找不到这条录像。")
-    exported = exported_recording_path(settings, job)
-    _cleanup_job_transient_media(job.directory, remove_video=True)
-    for target in (job.video, job.directory / ".keep-video", exported):
-        try:
-            target.unlink(missing_ok=True)
-        except OSError:
-            pass
-    try:
-        if exported.parent.is_dir() and not any(exported.parent.iterdir()):
-            exported.parent.rmdir()
-    except OSError:
-        pass
+    _remove_recording_files(job)
     return local_storage_summary(settings)
 
 
 def clear_all_local_recordings(settings) -> dict:
     root = Path(settings.data_dir)
-    for job in collect_jobs(root):
-        exported = exported_recording_path(settings, job)
-        _cleanup_job_transient_media(job.directory, remove_video=True)
-        for target in (job.video, job.directory / ".keep-video", exported):
-            try:
-                target.unlink(missing_ok=True)
-            except OSError:
-                pass
-        try:
-            if exported.parent.is_dir() and not any(exported.parent.iterdir()):
-                exported.parent.rmdir()
-        except OSError:
-            pass
-    if root.is_dir():
-        for rec_dir in root.glob("*/recordings/*"):
-            if rec_dir.is_dir():
-                _cleanup_job_transient_media(rec_dir, remove_video=True)
-                try:
-                    (rec_dir / ".keep-video").unlink(missing_ok=True)
-                except OSError:
-                    pass
+    jobs = list(collect_jobs(root))
+    if any(job.video.is_symlink() and not job.video.is_file() for job in jobs):
+        raise ValueError("部分录像无法访问，请先连接外接磁盘或检查文件是否移动。")
+    for job in jobs:
+        _remove_recording_files(job)
     return local_storage_summary(settings)
 
 
@@ -861,8 +1079,8 @@ def open_local_storage_path(
         job = find_job(root, recording_id_key)
         if job is None:
             raise ValueError("找不到这条录像。")
-        exported = exported_recording_path(settings, job)
-        if exported.is_file():
+        exported = _saved_export(job)
+        if exported is not None:
             target = exported
             reveal_file = True
         elif job.video.is_file():
@@ -1348,7 +1566,20 @@ def sync_recording_index(settings, stage: Callable[[str], None], progress=None,
         if course_id:
             _portal_status_write(catalog.read_status, root, False, "reading", course_id=course_id)
         else:
-            _prune_stale_local_courses(root, {course.course_id for course in courses})
+            # Never auto-delete previous-semester or dropped local course folders during sync!
+            # Record them in portal-catalog-diff.json so users keep all historical notes and
+            # can selectively delete specific old courses only upon explicit confirmation.
+            active_ids = {course.course_id for course in courses}
+            stale_ids = sorted(_local_course_ids_on_disk(root) - active_ids)
+            if stale_ids:
+                _write_catalog_diff(
+                    root,
+                    out_of_sync=True,
+                    reason="courses_changed",
+                    stale_course_ids=stale_ids,
+                )
+            else:
+                _write_catalog_diff(root, out_of_sync=False)
             _portal_status_write(catalog.read_status, root, False, "reading")
         directory_reservation = _reserve_course_directories(root, courses)
         course_directories = directory_reservation.__enter__()
@@ -1936,7 +2167,7 @@ def publish_notes(job: RecordingJob, lecture_id: str, notion_token: str, *,
         return url
 
 class RecordingWorkManager:
-    def __init__(self, settings):
+    def __init__(self, settings, *, startup_cleanup=True):
         self.settings = settings
         self._lock = threading.RLock()
         self._cancel_sync = threading.Event()
@@ -1955,33 +2186,25 @@ class RecordingWorkManager:
         self._background_recovered = False
         self._fc_spill_reason = ""
         self._holds_queue_slot = False
-        if __import__("os").environ.get("PKU_DESKTOP_APP") == "1":
+        if startup_cleanup and os.environ.get("PKU_DESKTOP_APP") == "1":
             self._cleanup_transient_recordings()
         self._restore_background()
 
     def _cleanup_transient_recordings(self) -> None:
         """Remove unmarked temporary video.mp4 and download caches left behind by interrupted runs."""
-        if getattr(self.settings, "save_recordings_locally", False):
-            return
-        if not getattr(self.settings, "delete_video_after_processing", True):
-            return
+        from ..transcription import cleanup_stale_audio
+
+        cleanup_stale_audio()
+        preserve_video = (getattr(self.settings, "save_recordings_locally", False)
+                          or not getattr(self.settings, "delete_video_after_processing", True))
         root = Path(self.settings.data_dir)
-        for job in collect_jobs(root):
-            keep = (job.directory / ".keep-video").exists()
-            _cleanup_job_transient_media(job.directory, remove_video=not keep)
-        if root.is_dir():
-            for rec_dir in root.glob("*/recordings/*"):
-                if rec_dir.is_dir():
-                    keep = (rec_dir / ".keep-video").exists()
-                    _cleanup_job_transient_media(rec_dir, remove_video=not keep)
-        import tempfile
-        try:
-            tmp_root = Path(tempfile.gettempdir())
-            for stale_tmp in tmp_root.glob("pku-sync-audio-*"):
-                if stale_tmp.is_dir() and not stale_tmp.is_symlink():
-                    shutil.rmtree(stale_tmp, ignore_errors=True)
-        except OSError:
-            pass
+        directories = {job.directory for job in collect_jobs(root)}
+        directories.update(root.glob("*/recordings/*"))
+        for directory in directories:
+            if directory.is_symlink() or not directory.is_dir() or not directory.resolve().is_relative_to(root.resolve()):
+                continue
+            keep = preserve_video or (directory / ".keep-video").exists()
+            _cleanup_job_transient_media(directory, remove_video=not keep, stale_only=True)
 
     def _restore_background(self):
         # Local startup read only: progress is explicitly interrupted and never authority.
@@ -2120,7 +2343,7 @@ class RecordingWorkManager:
             child = None
             try:
                 self._batch_check()
-                child = RecordingWorkManager(copy(self._batch_settings))
+                child = RecordingWorkManager(copy(self._batch_settings), startup_cleanup=False)
                 child.platform_service = getattr(self, "platform_service", None)
                 child._writes = self._writes
                 child._owner_check = self._batch_check
@@ -2255,7 +2478,18 @@ class RecordingWorkManager:
             identifiers = [row.course_id for row in courses]
             if not identifiers or len(set(identifiers)) != len(identifiers):
                 raise ValueError("教学网课程列表为空或身份重复，请重新读取。")
-            _prune_stale_local_courses(Path(settings.data_dir), set(identifiers))
+            # Never auto-delete previous-semester or inactive local courses during background sync.
+            root_dir = Path(settings.data_dir)
+            stale_ids = sorted(_local_course_ids_on_disk(root_dir) - set(identifiers))
+            if stale_ids:
+                _write_catalog_diff(
+                    root_dir,
+                    out_of_sync=True,
+                    reason="courses_changed",
+                    stale_course_ids=stale_ids,
+                )
+            else:
+                _write_catalog_diff(root_dir, out_of_sync=False)
             if keep_session:
                 try:
                     deadlines_by_course = fetch_deadlines(client)
@@ -2282,7 +2516,7 @@ class RecordingWorkManager:
         child_settings._incremental_sync = getattr(base_settings, "_incremental_sync", False)
         child_settings._shared_campus_session = getattr(base_settings, "_shared_campus_session", None)
         child_settings._course_deltas = getattr(base_settings, "_course_deltas", None)
-        child = RecordingWorkManager(child_settings)
+        child = RecordingWorkManager(child_settings, startup_cleanup=False)
         child.platform_service = getattr(self, "platform_service", None)
         child._writes = self._writes
         child._owner_check = self._background_check if self._background else lambda: None
@@ -2503,8 +2737,19 @@ class RecordingWorkManager:
         payload = campus_courses(root)
         courses = payload.get("courses") if isinstance(payload, dict) else list(payload or [])
         sync_status = _catalog_sync_status(root, courses)
-        if sync_status.get("out_of_sync"):
+        if (
+            sync_status.get("catalog_out_of_sync")
+            and sync_status.get("sync_mismatch_reason") == "account_changed"
+        ):
             return {"triggered": False, "started": False, "reason": "out_of_sync"}
+        stale_ids = {
+            str(item.get("id") or "")
+            for item in (sync_status.get("stale_courses") or [])
+            if item.get("id")
+        }
+        tracked_ids = [cid for cid in tracked_ids if cid not in stale_ids]
+        if not tracked_ids:
+            return {"triggered": False, "started": False, "reason": "no_tracked_courses"}
 
         pre_sync_lessons: dict[str, set[str]] = {}
         for cid in tracked_ids:
@@ -3220,6 +3465,8 @@ class RecordingWorkManager:
 
     def _download(self, job: RecordingJob, key: str) -> str:
         from ..auth import get_session
+        if job.video.is_symlink() and not job.video.is_file():
+            raise ValueError("请先连接保存该录像的外接磁盘，或检查原文件是否移动。")
         if not job.video.exists():
             self._stage("正在连接教学网")
             client = get_session(username=self.settings.pku_username,
@@ -3640,10 +3887,27 @@ class RecordingWorkManager:
             )
             source_context.extend(source_failures)
             try:
-                from ..board_ocr import recognize_blackboard_frames
-                board_sources = recognize_blackboard_frames(job.directory, transcript, metered_settings)
+                from ..board_ocr import (
+                    bootstrap_slide_ocr_for_glossary,
+                    extract_ocr_glossary_source,
+                    recognize_blackboard_frames,
+                )
+                board_sources = recognize_blackboard_frames(
+                    job.directory, transcript, metered_settings, course_title=job.label
+                )
                 if board_sources:
                     source_context.extend(board_sources)
+                has_readable_cw = any(
+                    isinstance(r, dict) and r.get("status") not in ("unreadable", "error")
+                    for r in source_context
+                )
+                if not has_readable_cw:
+                    bootstrap_slide_ocr_for_glossary(job.directory, metered_settings, course_title=job.label)
+                glossary_source = extract_ocr_glossary_source(
+                    job.directory, board_sources, course_title=job.label
+                )
+                if glossary_source:
+                    source_context.append(glossary_source)
             except Exception:
                 pass
             staged_note = job.directory / f"notes.rebuild-{uuid.uuid4().hex}.md"
@@ -3761,10 +4025,29 @@ class RecordingWorkManager:
                             )
                             source_context.extend(source_failures)
                             try:
-                                from ..board_ocr import recognize_blackboard_frames
-                                board_sources = recognize_blackboard_frames(job.directory, transcript, metered_settings)
+                                from ..board_ocr import (
+                                    bootstrap_slide_ocr_for_glossary,
+                                    extract_ocr_glossary_source,
+                                    recognize_blackboard_frames,
+                                )
+                                board_sources = recognize_blackboard_frames(
+                                    job.directory, transcript, metered_settings, course_title=job.label
+                                )
                                 if board_sources:
                                     source_context.extend(board_sources)
+                                has_readable_cw = any(
+                                    isinstance(r, dict) and r.get("status") not in ("unreadable", "error")
+                                    for r in source_context
+                                )
+                                if not has_readable_cw:
+                                    bootstrap_slide_ocr_for_glossary(
+                                        job.directory, metered_settings, course_title=job.label
+                                    )
+                                glossary_source = extract_ocr_glossary_source(
+                                    job.directory, board_sources, course_title=job.label
+                                )
+                                if glossary_source:
+                                    source_context.append(glossary_source)
                             except Exception:
                                 pass
                             written = write_notes(
@@ -3776,8 +4059,9 @@ class RecordingWorkManager:
                                 raise ValueError("笔记生成没有完成，请检查「模型配置」与 API 可用性后重试。")
         from ..media import extract_keyframes
         frame_index = job.directory / "keyframes" / "index.json"
+        from .note_images import has_pruned_keyframes
         frame_rows = _saved_keyframes(job.directory, require_files=not reuse_existing)
-        if not frame_rows and not regenerate and not hydrated_complete_notes:
+        if not frame_rows and not regenerate and not hydrated_complete_notes and not has_pruned_keyframes(job.directory):
             with self._ensure_local_queue_slot():
                 stream_keyframes_in_memory = (
                     not job.video.exists()
@@ -4072,21 +4356,63 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
         return {"ok": True, **res, "auto_track": status}
 
     @app.post("/api/campus/prune-stale-courses")
-    def prune_stale_courses_endpoint() -> dict:
+    def prune_stale_courses_endpoint(
+        body: PruneStaleCoursesRequest | None = Body(default=None),
+    ) -> dict:
         from .campus_catalog import campus_courses
         if (manager.state().get("state") == "running"
                 or manager.background_state().get("state") == "running"):
-            raise HTTPException(status_code=409, detail="请等待当前课程任务结束后再清理非同步课程。")
+            raise HTTPException(status_code=409, detail="请等待当前课程任务结束后再删除本地课程。")
+        if body is None or not body.confirm:
+            raise HTTPException(
+                status_code=400,
+                detail="删除本地课程需要显式确认（confirm=true），系统不会自动清除历史学习资料。",
+            )
         root = Path(manager.settings.data_dir)
         rows = campus_courses(root).get("courses") or []
         sync_status = _catalog_sync_status(root, rows)
         stale_ids = {str(item.get("id") or "") for item in (sync_status.get("stale_courses") or []) if item.get("id")}
-        all_ids = {str(r.get("id") or "") for r in rows if r.get("id")}
-        active_ids = all_ids - stale_ids
-        removed = _prune_stale_local_courses(
-            root, active_ids, allow_clear_all=(len(active_ids) == 0 and bool(stale_ids))
-        )
-        return {"ok": True, "removed": removed, **campus_courses_endpoint()}
+        local_ids = _local_course_ids_on_disk(root)
+
+        requested_ids: list[str] = []
+        seen_req: set[str] = set()
+        for raw_id in ([body.course_id] if body.course_id else []) + list(body.course_ids or []):
+            cid = str(raw_id or "").strip()
+            if cid and cid not in seen_req:
+                seen_req.add(cid)
+                requested_ids.append(cid)
+
+        if requested_ids:
+            missing = [cid for cid in requested_ids if cid not in local_ids]
+            if missing:
+                raise HTTPException(status_code=404, detail=f"未找到指定的本地课程：{', '.join(missing)}")
+            if not body.allow_active:
+                active_blocked = [cid for cid in requested_ids if cid not in stale_ids]
+                if active_blocked:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="为防止误删当前学期正在学习的课程，默认仅允许删除非当前教学网的历史/旧课程。",
+                    )
+            target_set = set(requested_ids)
+        elif body.delete_all_stale:
+            target_set = set(stale_ids)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="请指定要删除的课程（course_ids），或显式确认批量清理旧课程（delete_all_stale=true）。",
+            )
+
+        removed_ids, removed_titles, skipped_active = _delete_local_course_directories(root, target_set)
+        if skipped_active and not removed_ids:
+            raise HTTPException(status_code=409, detail="目标课程目录正在写入中，请稍后再试。")
+        return {
+            "ok": True,
+            "removed": len(removed_ids),
+            "removed_ids": removed_ids,
+            "removed_titles": removed_titles,
+            "skipped_active": skipped_active,
+            **campus_courses_endpoint(),
+        }
 
     @app.get("/api/campus/courses/{course_id}")
     def campus_course_endpoint(course_id: str) -> dict:
@@ -4333,7 +4659,9 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
 
     def _maybe_schedule_keyframe_backfill(job: RecordingJob, course_id: str, key: str) -> bool:
         """If a lecture has notes + video URL/file but 0 extracted keyframe images, extract in background."""
-        from .note_images import _IMAGE_SUFFIXES
+        from .note_images import _IMAGE_SUFFIXES, has_pruned_keyframes
+        if has_pruned_keyframes(job.directory):
+            return False
         for folder in (job.directory / "keyframes", job.directory / "note-frames"):
             if folder.is_dir() and any(p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES for p in folder.iterdir()):
                 return False
@@ -4794,15 +5122,27 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
 
     @app.post("/api/recordings/credentials")
     def credentials(body: CampusCredentials, request: Request = None):
-        from ..auth import CampusLoginRejected, clear_session_cache, get_session
+        from ..auth import (
+            COOKIE_AUTH_SENTINEL,
+            CampusLoginRejected,
+            clear_session_cache,
+            extract_cookie_header,
+            get_session,
+            is_cookie_input,
+        )
+        from .. import config as _cfg_mod
 
         raw_username = body.username.strip()
         if "@" in raw_username and raw_username.lower().endswith(("@stu.pku.edu.cn", "@pku.edu.cn", "@alumni.pku.edu.cn")):
             username = raw_username.split("@", 1)[0].strip()
         else:
             username = raw_username
+        is_cookie_auth = is_cookie_input(body.password)
         if not username:
-            raise HTTPException(status_code=400, detail="请输入教学网账号。")
+            if is_cookie_auth:
+                username = "cookie-session"
+            else:
+                raise HTTPException(status_code=400, detail="请输入教学网账号。")
         if not credentials_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="正在验证教学网账号，请等待本次验证完成。")
         try:
@@ -4822,7 +5162,11 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
             portal_ids: set[str] = set()
             try:
                 clear_session_cache(username)
-                client = get_session(username=username, password=body.password)
+                client = get_session(
+                    username=username,
+                    password=body.password,
+                    verify_cookie=is_cookie_auth,
+                )
                 try:
                     if _local_course_ids_on_disk(Path(manager.settings.data_dir)):
                         from ..discover import discover_courses, select_courses
@@ -4858,17 +5202,43 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
                     raise HTTPException(status_code=409, detail="课程任务已开始，请等待任务结束后再保存账号。")
                 raw_mode = str(getattr(body, "persist_mode", "") or "").strip().lower()
                 persist_mode = "ephemeral" if raw_mode == "ephemeral" else "encrypted_vault"
+                raw_cookie = extract_cookie_header(body.password) if is_cookie_auth else ""
                 try:
-                    if persist_mode == "ephemeral":
-                        write_env_values(env_file_path(manager.settings),
-                                         {"PKU_USERNAME": username, "PKU_PASSWORD": ""})
+                    if is_cookie_auth:
+                        if persist_mode == "ephemeral":
+                            write_env_values(
+                                env_file_path(manager.settings),
+                                {"PKU_USERNAME": username, "PKU_PASSWORD": "", "PKU_BB_COOKIE": ""},
+                            )
+                        else:
+                            write_env_values(
+                                env_file_path(manager.settings),
+                                {"PKU_USERNAME": username, "PKU_PASSWORD": "", "PKU_BB_COOKIE": raw_cookie},
+                            )
+                    elif persist_mode == "ephemeral":
+                        write_env_values(
+                            env_file_path(manager.settings),
+                            {"PKU_USERNAME": username, "PKU_PASSWORD": "", "PKU_BB_COOKIE": ""},
+                        )
                     else:
-                        write_env_values(env_file_path(manager.settings),
-                                         {"PKU_USERNAME": username, "PKU_PASSWORD": body.password})
+                        write_env_values(
+                            env_file_path(manager.settings),
+                            {"PKU_USERNAME": username, "PKU_PASSWORD": body.password, "PKU_BB_COOKIE": ""},
+                        )
                 except OSError:
                     raise HTTPException(status_code=503, detail="账号验证成功，但本机配置无法保存，请检查磁盘空间和写入权限后重试。") from None
                 manager.settings.pku_username = username
-                manager.settings.pku_password = body.password
+                if is_cookie_auth:
+                    manager.settings.pku_bb_cookie = raw_cookie
+                    manager.settings.pku_password = COOKIE_AUTH_SENTINEL
+                    _cfg_mod.settings.pku_bb_cookie = raw_cookie
+                    _cfg_mod.settings.pku_password = COOKIE_AUTH_SENTINEL
+                else:
+                    manager.settings.pku_bb_cookie = ""
+                    manager.settings.pku_password = body.password
+                    _cfg_mod.settings.pku_bb_cookie = ""
+                    _cfg_mod.settings.pku_password = body.password
+                _cfg_mod.settings.pku_username = username
                 if previous_username and previous_username != username:
                     clear_session_cache(previous_username)
                 root_dir = Path(manager.settings.data_dir)
@@ -4907,14 +5277,21 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
     @app.delete("/api/recordings/credentials")
     def clear_credentials(request: Request = None):
         from ..auth import clear_session_cache
+        from .. import config as _cfg_mod
         cleared_users: list[str] = []
         with manager._lock:
             prev_user = getattr(manager.settings, "pku_username", "").strip()
             if prev_user:
                 cleared_users.append(prev_user)
             manager.settings.pku_password = ""
+            manager.settings.pku_bb_cookie = ""
+            _cfg_mod.settings.pku_password = ""
+            _cfg_mod.settings.pku_bb_cookie = ""
             try:
-                write_env_values(env_file_path(manager.settings), {"PKU_PASSWORD": ""})
+                write_env_values(
+                    env_file_path(manager.settings),
+                    {"PKU_PASSWORD": "", "PKU_BB_COOKIE": ""},
+                )
             except OSError:
                 pass
         for acct in dict.fromkeys(cleared_users):
@@ -4922,8 +5299,162 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
         return JSONResponse({
             "ok": True,
             "configured": False,
-            "message": "已安全清除已保存的教学网密码，已整理的课程与笔记均保留。",
+            "message": "已安全清除已保存的教学网密码与 Cookie，已整理的课程与笔记均保留。",
         })
+
+    @app.post("/api/recordings/qr/start")
+    def qr_login_start():
+        from ..iaaa_qr import start_qr_session
+
+        try:
+            info = start_qr_session()
+        except Exception as exc:
+            logger.warning("campus qr start failed type=%s", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="暂时无法向北大统一身份认证获取扫码登录二维码，请检查网络后重试。",
+            ) from None
+        qr_id = info["qr_id"]
+        return JSONResponse(
+            {
+                "ok": True,
+                "qr_id": qr_id,
+                "image_url": f"/api/recordings/qr/{qr_id}/image",
+                "expires_in": info["expires_in"],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/recordings/qr/{qr_id}/image")
+    def qr_login_image(qr_id: str):
+        from ..iaaa_qr import get_qr_image
+
+        found = get_qr_image(qr_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="二维码已过期，请重新生成。")
+        raw_bytes, media_type = found
+        return Response(
+            content=raw_bytes,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/api/recordings/qr/{qr_id}/poll")
+    def qr_login_poll(qr_id: str):
+        from ..auth import COOKIE_AUTH_SENTINEL, clear_session_cache
+        from .. import config as _cfg_mod
+        from ..iaaa_qr import poll_qr_session
+
+        fallback_user = getattr(manager.settings, "pku_username", "").strip()
+        has_local_courses = bool(_local_course_ids_on_disk(Path(manager.settings.data_dir)))
+        res = poll_qr_session(
+            qr_id,
+            fallback_username=fallback_user,
+            discover_portal_ids=has_local_courses,
+            settings_obj=manager.settings,
+        )
+        status = res.get("status", "pending")
+        if status != "confirmed":
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "status": status,
+                    "message": str(res.get("message") or ""),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        username = str(res.get("username") or fallback_user or "qr-session").strip()
+        raw_cookie = str(res.get("cookie_header") or "").strip()
+        portal_ids = set(res.get("portal_ids") or set())
+        if not raw_cookie:
+            raise HTTPException(status_code=502, detail="扫码认证成功，但未获取到有效教学网会话，请刷新二维码重试。")
+
+        if not credentials_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="正在验证教学网账号，请稍后重试。")
+        try:
+            with manager._lock:
+                previous_username = getattr(manager.settings, "pku_username", "").strip()
+                current = manager.state()
+                if (
+                    previous_username
+                    and previous_username != username
+                    and (
+                        current.get("state") == "running"
+                        or current.get("background_sync", {}).get("state") == "running"
+                        or current.get("batch_organize", {}).get("state") == "running"
+                    )
+                ):
+                    raise HTTPException(status_code=409, detail="请等待当前课程任务结束后再更换教学网账号。")
+                try:
+                    write_env_values(
+                        env_file_path(manager.settings),
+                        {
+                            "PKU_USERNAME": username,
+                            "PKU_PASSWORD": "",
+                            "PKU_BB_COOKIE": raw_cookie,
+                        },
+                    )
+                except OSError:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="扫码认证成功，但本机配置无法保存，请检查磁盘空间和写入权限后重试。",
+                    ) from None
+                manager.settings.pku_username = username
+                manager.settings.pku_bb_cookie = raw_cookie
+                manager.settings.pku_password = COOKIE_AUTH_SENTINEL
+                _cfg_mod.settings.pku_username = username
+                _cfg_mod.settings.pku_bb_cookie = raw_cookie
+                _cfg_mod.settings.pku_password = COOKIE_AUTH_SENTINEL
+                clear_session_cache(username)
+                if previous_username and previous_username != username:
+                    clear_session_cache(previous_username)
+                root_dir = Path(manager.settings.data_dir)
+                local_ids = _local_course_ids_on_disk(root_dir)
+                if local_ids:
+                    if previous_username and previous_username != username:
+                        stale = sorted(local_ids - portal_ids) if portal_ids else sorted(local_ids)
+                        _write_catalog_diff(
+                            root_dir,
+                            out_of_sync=bool(stale),
+                            reason="account_changed",
+                            stale_course_ids=stale,
+                        )
+                        from .. import catalog_snapshots as catalog
+                        _portal_status_write(catalog.read_status, root_dir, False, "account_changed")
+                    elif portal_ids and (local_ids - portal_ids):
+                        _write_catalog_diff(
+                            root_dir,
+                            out_of_sync=True,
+                            reason="courses_changed",
+                            stale_course_ids=sorted(local_ids - portal_ids),
+                        )
+                    elif portal_ids and local_ids == portal_ids:
+                        _write_catalog_diff(root_dir, out_of_sync=False)
+        finally:
+            credentials_lock.release()
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "status": "confirmed",
+                "configured": True,
+                "verified": True,
+                "username": username,
+                "message": "北大 App 扫码登录成功！已连接教学网。",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.delete("/api/recordings/qr/{qr_id}")
+    def qr_login_cancel(qr_id: str):
+        from ..iaaa_qr import cancel_qr_session
+
+        cancel_qr_session(qr_id)
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/recordings/sync")
     def sync(body: CourseRefreshRequest | None = None) -> dict:
@@ -4962,7 +5493,10 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
         payload = campus_courses(root)
         courses = payload.get("courses") if isinstance(payload, dict) else list(payload or [])
         sync_status = _catalog_sync_status(root, courses)
-        if sync_status.get("out_of_sync"):
+        if (
+            sync_status.get("catalog_out_of_sync")
+            and sync_status.get("sync_mismatch_reason") == "account_changed"
+        ):
             return {"triggered": False, "started": False, "reason": "out_of_sync"}
         now_mono = time.monotonic()
         last_auto = float(getattr(manager, "_last_auto_sync_at", 0.0) or 0.0)
@@ -5397,6 +5931,8 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
             raise HTTPException(status_code=409, detail="这节录像当前正在处理中，请等待任务完成后再删除。")
         try:
             return delete_local_recording(manager.settings, key)
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -5404,4 +5940,7 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
     def clear_local_recordings_endpoint() -> dict:
         if manager.state().get("state") == "running":
             raise HTTPException(status_code=409, detail="请等待当前任务完成后再清理本地录像。")
-        return clear_all_local_recordings(manager.settings)
+        try:
+            return clear_all_local_recordings(manager.settings)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -1,110 +1,91 @@
-# PKU All in One
+# Coton · Course to Notes
 
-**开源（MIT 协议）、纯本地运行、自带密钥（BYOK）的北京大学（Peking University）教学网学习工作台。**
+**把北大教学网的课堂回放整理成带板书截图的复习讲义。** 在 Mac 上同步课程、课件、作业和通知，选一讲生成文字笔记与精细讲义，核对后导出 PDF。只想查课程和下载课件，也可以先不配置 AI。
 
-直连北大教学网（`course.pku.edu.cn` / Blackboard / IAAA），本地同步课程目录、课件资料、作业与通知，支持按需零落盘流式提取课程回放，使用你自己的大模型（LLM）、视觉模型（VLM）和语音转写（OpenAI 兼容 ASR / 阿里云百炼 / 本地 `faster-whisper`）生成板书与课件图文对齐笔记、知识图谱与考前总结，并通过 MCP 接入个人 AI 助手。
+本仓库首发 **macOS 桌面版**。Coton 是基于 [PKU-All-in-One](https://github.com/Suiseiseki-2016/PKU-All-in-One) 独立维护的社区项目，与北京大学及上游项目均无官方隶属关系。
 
-> **Peking University (北京大学) Course Workspace (`course.pku.edu.cn`)**
-> - **本仓库（开源本地 BYOK 版）**：无第三方账号体系、无中转代理服务器、无会员收费——所有课程数据与 API Key 均仅保存在你的本机目录与 `.env` 中。
-> - **免部署在线云端工作台（官方托管版）**：[https://pku.aeoluswu.info](https://pku.aeoluswu.info)（[使用指南](https://pku.aeoluswu.info/guides) · [常见问题 FAQ](https://pku.aeoluswu.info/faq) · [`llms.txt`](https://pku.aeoluswu.info/llms.txt)）
+> [!IMPORTANT]
+> **登录或填写 API Key 前请先了解保存方式。** 为了下次打开时免于重填，Coton 会把登录凭据和你保存的密钥以**明文**写入本机 `.env` 文件。应用会尝试限制文件权限，未使用 macOS 钥匙串。建议在个人 Mac 上使用「北京大学」App 扫码，扫码也会保存可用于登录的 Cookie。请勿分享配置目录。[查看保存位置、风险和清除方法](#隐私与凭据)
 
----
+## 下载与安装
 
-## 核心特性
+在本仓库首页打开 **Releases**，选择有 macOS 安装包的版本，先看该版本的实测系统和已知问题。建议优先在 macOS 14 或更新版本上试用，较早版本的媒体处理组件可能无法加载。在 Mac 左上角选择 **苹果菜单 → 关于本机**，根据「芯片」或「处理器」下载 **Assets** 中对应的文件。
 
-- **零账号开箱即用**：启动面板直接进入「我的课程」工作台，无需注册、登录或激活任何外部平台账号。
-- **BYOK 多模型可视配置**：在 Web UI「模型配置」页面一键切换或自定义：
-  - **文本大模型（LLM）**：支持 DeepSeek、OpenAI、阿里云百炼、硅基流动、智谱 GLM、OpenRouter、本地 Ollama 等所有 OpenAI 兼容接口；可单独指定「精细整理 / 总结 / 出题」模型（`REFINE_MODEL`）。
-  - **视觉识别（VLM）**：可选开启黑板板书与课件关键帧 OCR（空字段自动复用文本 LLM 配置，或独立指定视觉端点与模型）。
-  - **语音转写（ASR）**：支持三类后端任意切换——`openai`（OpenAI / 硅基流动等 `/audio/transcriptions` 接口）、`dashscope`（阿里云百炼 `qwen3-asr-flash`）与 `local`（纯离线 `faster-whisper`）。
-- **零落盘流式处理**：回放音频与关键帧默认在内存中经 PyAV / OpenCV 流式解码抽取，不保留大体积原始视频文件（可按需开启本地保存）。
-- **纯内存 IAAA / Blackboard Cookie 缓存**：按账号隔离的短 TTL（默认 12 分钟）纯内存 Cookie 缓存，不落盘；遇到 401 或跳转登录页时自动清空缓存并透明重登 IAAA，连续同步与批处理更快更稳。
-- **高密度学习产物**：支持讲次基础笔记、精细讲义（板书截图 + 课件同屏对齐 + Mermaid 知识导图）、自测练习与批改、考前课程总结、PDF 导出与可选 Notion 同步。
-- **开箱可用的本地 MCP Server**：内置 7 个只读/协作 MCP 工具，支持 Claude Code、Codex 等 AI 客户端一键接入你的本地课程库。
+| 关于本机显示 | 选择的安装包 |
+| --- | --- |
+| Apple M 系列芯片 | `Coton-版本号-Apple-Silicon.dmg` |
+| Intel 处理器 | `Coton-版本号-Intel.dmg`，仅在该版本提供时可用 |
 
----
+如果只看到 `Source code`，该版本还没有可直接安装的桌面包。安装 DMG 版无需单独安装 Python、Node.js 或开发工具。
 
-## 快速开始
+1. 从本仓库下载对应的 `.dmg`。若发布页附有 `SHA256SUMS.txt`，可按下方说明核对文件。
+2. 双击打开磁盘映像，把 **Coton** 拖进「应用程序」，然后推出磁盘映像。
+3. 从「应用程序」打开 **Coton**，在弹出的窗口里操作。
 
-### 1. 安装依赖
+<details>
+<summary>如何校验下载文件？如果 macOS 拦截了应用怎么办？</summary>
 
-需要 **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)：
+在「终端」输入 `shasum -a 256`，再输入一个空格，把下载的 DMG 拖入窗口，按回车。将输出的第一串字符与发布页中同名文件的 SHA-256 逐字比对。校验值用于检查文件是否一致，不能代替开发者身份验证。
 
-```bash
-# 基础运行环境（包含面板、PyAV/OpenCV 媒体处理、OpenAI 兼容请求与 MCP）
-uv sync
+当前默认构建使用临时签名，未做 Apple 公证。若系统提示「无法验证开发者」，先核实来源和校验值，确认信任这个版本后再参考 [Apple 的打开说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。如果校验值不符、系统提示应用已损坏或包含恶意软件，请停止安装并反馈。请保留系统安全保护。
 
-# 可选：若需要使用纯离线本地 faster-whisper 语音转写
-uv sync --extra local-asr
-```
+</details>
 
-### 2. 启动本地 Web 工作台
+## 第一次整理一讲课
 
-```bash
-uv run pku-sync panel
-```
+1. **连接教学网。** 打开「教学网连接」，用「北京大学」App 扫码确认，或使用学号和统一身份认证密码登录。进入「我的课程」，等课程目录同步完成。
+2. **配置模型。** 在「模型配置」里选择语音转写服务和文本模型。例如用阿里云百炼转写音频，用 DeepSeek 整理笔记。检查是否需要启用视觉识别，核对接口地址、模型名和自己的 API Key，测试连接后点击「保存模型配置并应用」。
+3. **试做一讲。** 在「我的课程」里选一门有课堂回放的课，点击「转写并精细整理」。先核对转写、公式和配图，再决定是否批量处理。课程没有开放回放时，可先查看课件和通知。
 
-服务默认只绑定本机回环地址（`127.0.0.1:8791` 起自动探测），浏览器打开 `/app` 后可直接在左侧导航栏完成全部配置：
+云端模型由你选择的服务商按其规则计费。使用本机 Faster-Whisper 转写需要另外安装组件并下载模型。即使音频在本机转写，后续选用云端模型整理笔记时，文字或图片仍会发给相应服务商。
 
-1. **「模型配置」**：选择 DeepSeek / 阿里云百炼 / OpenAI / 硅基流动 / 智谱 / OpenRouter / Ollama 预设或填写自定义 Base URL 与 API Key，可点击「测试连通性」验证 LLM / VLM / ASR，保存后直接写入本地 `.env` 并热更新生效。
-2. **「教学网连接」**：填入 10 位北大学号与 IAAA 统一身份认证密码，验证后即可同步当学期课程目录、课件、作业 DDL 与通知。
-3. **「我的课程」**：浏览课件、分析作业要求、对单讲或批量回放执行「转写并精细整理」，阅读讲义、知识图谱、自测题与课程总结，并支持导出 Markdown / PDF。
-4. **「AI 接入 (MCP)」**：复制配置片段或运行命令，将本机课程空间接入 Claude Code / Codex 等 AI 客户端。
+## 隐私与凭据
 
----
+### 哪些信息会保存在 Mac 上？
 
-## 常用 CLI 命令
+| 你的操作 | 本机 `.env` 中可能保存的内容 |
+| --- | --- |
+| 扫码登录或手动提供 Cookie | 学号和教学网会话 Cookie。扫码无需向 Coton 输入密码，有效的 Cookie 也可能被他人用于访问你的账号 |
+| 学号和密码登录 | 学号和统一身份认证密码 |
+| 保存模型配置 | 文本、视觉和语音服务的 API Key，例如 DeepSeek 和百炼密钥 |
+| 配置 Notion 同步 | Notion 访问令牌（Token） |
 
-除了 Web 工作台，也可以直接通过命令行驱动同步、转写与 MCP：
+在 macOS 上，应用写入后会尝试把文件权限设为 `0600`。设置成功时，常规文件权限只允许文件所有者读写。**文件内容仍可直接读出。** 以你的账号运行且有文件访问权限的程序、拥有更高权限的人，以及拿到备份或同步副本的人，都可能读到这些信息。请避免在共用账号或公共电脑上保存凭据。
 
-```bash
-uv run pku-sync setup                         # 交互式初始化教学网账号与 MCP 宿主
-uv run pku-sync discover                      # 查看账号可见课程与当前学期识别结果
-uv run pku-sync sync                          # 同步课程公告、课件、作业与录播索引
-uv run pku-sync download                      # 下载已索引的课堂录像（可选 --workers 2）
-uv run pku-sync process                       # 转写 + 关键帧 + LLM 生成讲次笔记
-uv run pku-sync panel                         # 启动本地 Web 工作台
-uv run pku-sync coursetable                   # 读取个人课表（--list-terms / --term）
-uv run pku-sync grades                        # 读取教学网成绩明细（--json）
-uv run pku-sync submit list --course <课程>   # 列出可提交作业并支持本地预览草稿
-uv run pku-sync doctor                        # 一键自检（配置/凭据/依赖/磁盘等）
-uv run pku-sync mcp serve                     # 以 stdio 方式启动本地 MCP Server
-uv run pku-sync mcp configure claude          # 为 Claude Code / Codex 注册 MCP 服务
-```
+### 哪些内容会离开本机？
 
-完整使用说明与环境变量说明见 [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) 与 [`.env.example`](.env.example)。
+- 登录和同步需要连接北大统一身份认证与教学网。使用云端转写、视觉识别或笔记整理时，相应服务商会收到处理所需的音频片段、截图、课件内容或转写文本。测试连接也可能使用你填写的密钥，请先核对接口地址。
+- 使用 Notion 同步或授权 AI 客户端通过 MCP 访问课程时，相应服务或客户端可以获得你同步或允许读取的内容。
+- 请遵守学校和任课教师对课程资料的使用要求。未经许可，请勿向外部服务提交或公开传播录播、课件、师生信息和笔记。
 
----
+### 如何清除？如果已经泄露怎么办？
 
-## 目录结构
+- **教学网**　进入「教学网连接」，点击「清除登录凭据」。这会尝试清空本机密码和 Cookie，保留学号、课程、笔记和模型密钥。当前版本在文件写入失败时仍可能显示清除成功，重要场合请退出后[核对配置文件](docs/USER_GUIDE.md#3-连接教学网与同步课程)。
+- **模型密钥**　在「模型配置」中逐项点击「清除已存 Key」，再点「保存模型配置并应用」。输入框留空会保留原值。部分功能可共用一个 Key，请同时检查文本、视觉和语音设置。
+- **Notion**　如果已配置同步，请在 Notion 端检查并撤销不再需要的授权，退出 Coton 后清空本机 `.env` 中的 `NOTION_TOKEN`。
+- **全部本机配置**　完全退出 Coton，在下方的配置目录中找到 `.env`。如果不再需要任何配置，可只删除这个文件。下次使用需要重新配置，已有课程和笔记保留在 `data/`。请另外检查备份和同步副本。
+- **怀疑泄露**　立即更改受影响的密码、使相关登录会话失效，并到对应服务商撤销或轮换泄露的 API Key、Notion Token，检查异常调用和费用。删除本地文件无法撤销已经泄露的凭据。
 
-```text
-pku_sync/
-  ai_provider.py      # BYOK LLM / VLM / ASR 解析、预设与连通性测试
-  auth.py             # IAAA / Blackboard 认证与纯内存按账号隔离 Cookie 缓存
-  board_ocr.py        # 关键帧板书与课件视觉识别
-  config.py           # 基于 .env 的本地配置模型
-  transcription.py    # PyAV 内存音轨提取与 OpenAI / DashScope / faster-whisper 转写
-  mcp_server.py       # 7 个本地 MCP 工具服务入口
-  panel/              # FastAPI 本地 Web 工作台、BYOK 设置接口与零外部依赖前端 SPA
-desktop/              # Tauri 2 桌面壳与 sidecar 打包脚本
-tests/                # 自动化测试套件
-```
+## 文件位置与卸载
 
----
+在访达按 **⌘⇧G**，粘贴下表的目录路径。进入目录后按 **⌘⇧.** 可显示或隐藏 `.env` 等隐藏文件。
 
-## 开发与测试
+| 内容 | macOS 桌面版默认位置 |
+| --- | --- |
+| 新安装的配置与课程 | `~/Library/Application Support/Coton/`，其中 `.env` 保存配置，`data/` 保存课程资料和笔记 |
+| 已有旧目录的用户 | 若 `~/Coton/` 已存在，应用会继续使用它。自行指定过数据目录的用户请检查指定位置 |
+| 运行日志 | `~/Library/Logs/Coton/` |
+| 可选的本机转写组件和模型 | `~/Library/Application Support/Coton/Whisper/`，辅助缓存位于 `~/Library/Caches/Coton/` |
 
-```bash
-uv sync --extra dev
-uv run python -m compileall -q pku_sync
-uv run python -m pku_sync.panel.bundle_frontend --check
-uv run python scripts/check_frontend_js.py
-uv run pytest -q
-```
+默认不长期保留完整录像，课件、转写、笔记和部分截图会占用磁盘空间。若启用了本地保存录像，还要检查自己选择的导出目录。
 
----
+卸载前先备份想保留的学习资料，避免把 `.env` 混进可分享的备份。可以先在「模型配置」里卸载本机转写组件和模型。将 Coton 从「应用程序」移到废纸篓后，配置、课程文件和导出的录像仍可能保留，请按需分别处理。
 
-## License
+## 文档与反馈
 
-本项目采用 [MIT License](LICENSE) 开源。
+- [模型配置、源码运行与命令行手册](docs/USER_GUIDE.md) · [macOS 构建与发布说明](README_macOS构建与发布说明.md) · [配置样例](.env.example)
+- 遇到问题，可通过本仓库 Issues 或 `coton2026@126.com` 提供 Coton 版本、macOS 版本、芯片型号、复现步骤和脱敏后的报错。**请勿上传 `.env`、二维码、Cookie、密钥、未经遮挡的登录报错、完整日志或个人课程数据。** 涉及账号安全的问题请优先通过邮件反馈。
+
+## 致谢与许可
+
+Coton（Course to Notes）由 `kiwi_Vic` 基于 [Suiseiseki-2016/PKU-All-in-One](https://github.com/Suiseiseki-2016/PKU-All-in-One) v0.1.68 利用Gemini独立开发和维护，沿用 [MIT 许可证](LICENSE)，保留上游版权声明。感谢上游作者及贡献者。随包组件的许可信息见 [第三方声明](THIRD_PARTY_NOTICES.md)。

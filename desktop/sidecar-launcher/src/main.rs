@@ -98,6 +98,9 @@ fn run() -> ExitCode {
         let mut cmd = Command::new(&python);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Ignore unrelated Python user packages and never write into the signed app.
+        #[cfg(target_os = "macos")]
+        cmd.args(["-I", "-B"]);
         cmd.arg("-m").arg("pku_sync").args(&forwarded);
         cmd.env("PYTHONUTF8", "1");
         // The runtime lives inside the signed app bundle. Never let Python

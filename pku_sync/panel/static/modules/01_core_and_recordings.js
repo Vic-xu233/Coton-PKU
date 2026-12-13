@@ -7,6 +7,9 @@
   var toastEl = document.getElementById("toast");
   var toastTimer = null;
   var pollTimer = null;
+  var qrPollTimer = null;
+  var qrPollInFlight = false;
+  var localAsrPollTimer = null;
   var notionParentsRead = null;
   var notionParentsEpoch = 0;
   var accountQuotaEpoch = 0;
@@ -86,6 +89,8 @@
     view: "dashboard",
     campus: { courses: [], course: null, courseCache: {}, courseId: "", loading: false, error: "", configured: false, cookieKeyMissing: false, persistMode: "", home: null, parents: [], parentId: "", catalogAutoStarted: false, parentError: "", query: "", termFilter: "", category: "all", dateQuery: "", materialQuery: "", demoConnection: false, submission: { selectedId: "", draft: null, error: "", form: { submission_mode: "zip", notion_url: "", archive_name: "", code_filename: "", attachments: [] } } },
     recordings: { configured: false, editingCredentials: false, loading: false, syncPending: false, backgroundPending: false, background: { state: "idle" }, batch: { state: "idle" }, error: "", task: { state: "idle" }, taskCourseId: "", noteStrategyByKey: {}, directOss: true },
+    qrLogin: { mode: "qr", qrId: "", imageUrl: "", status: "idle", message: "", expiresAt: 0, polling: false },
+    localAsr: { loading: false, loaded: false, inspection: null, job: null, installerOpen: false, mirror: "official", variant: "cuda", error: "" },
     localRecordings: { open: false, loading: false, saveLocally: false, downloadDir: "", effectiveDir: "", count: 0, totalBytes: 0, items: [] },
     autoTrack: { open: false, enabled: false, trackedCourseIds: [], intervalMinutes: 120, autoOrganizeNewRecordings: true, notesStrategy: "topics", lastCheckedAt: "", lastCheckStatus: "idle", lastCheckSummary: "", nextCheckAt: "", isDue: false, recentEvents: [], busy: false },
     termReview: { courseId: "", recordingId: "", status: "idle", target: null, transcriptSha256: "", videoAvailable: false, confirmed: false, error: "" },
@@ -682,6 +687,43 @@
     });
   }
 
+  function isCourseTracked(courseId) {
+    var cid = String(courseId || "").trim();
+    if (!cid || !state.autoTrack || !Array.isArray(state.autoTrack.trackedCourseIds)) return false;
+    return state.autoTrack.trackedCourseIds.indexOf(cid) >= 0;
+  }
+
+  function formatAutoTrackInterval(minutes) {
+    var mins = Number(minutes) || 120;
+    if (mins >= 60 && mins % 60 === 0) return "每 " + (mins / 60) + " 小时";
+    return "每 " + mins + " 分钟";
+  }
+
+  function applyAutoTrackPayload(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (!state.autoTrack) {
+      state.autoTrack = {
+        open: false, enabled: false, trackedCourseIds: [], intervalMinutes: 120,
+        autoOrganizeNewRecordings: true, notesStrategy: "topics", lastCheckedAt: "",
+        lastCheckStatus: "idle", lastCheckSummary: "", nextCheckAt: "", isDue: false,
+        recentEvents: [], busy: false
+      };
+    }
+    if (Array.isArray(payload.tracked_course_ids)) {
+      state.autoTrack.trackedCourseIds = payload.tracked_course_ids.map(function (id) { return String(id || "").trim(); }).filter(Boolean);
+    }
+    if (typeof payload.enabled === "boolean") state.autoTrack.enabled = payload.enabled;
+    if (payload.interval_minutes !== undefined) state.autoTrack.intervalMinutes = Number(payload.interval_minutes) || 120;
+    if (typeof payload.auto_organize_new_recordings === "boolean") state.autoTrack.autoOrganizeNewRecordings = payload.auto_organize_new_recordings;
+    if (typeof payload.notes_strategy === "string" && payload.notes_strategy) state.autoTrack.notesStrategy = payload.notes_strategy;
+    if (typeof payload.last_checked_at === "string") state.autoTrack.lastCheckedAt = payload.last_checked_at;
+    if (typeof payload.last_check_status === "string") state.autoTrack.lastCheckStatus = payload.last_check_status;
+    if (typeof payload.last_check_summary === "string") state.autoTrack.lastCheckSummary = payload.last_check_summary;
+    if (typeof payload.next_check_at === "string") state.autoTrack.nextCheckAt = payload.next_check_at;
+    if (typeof payload.is_due === "boolean") state.autoTrack.isDue = payload.is_due;
+    if (Array.isArray(payload.recent_events)) state.autoTrack.recentEvents = payload.recent_events;
+  }
+
   function toggleCourseAutoTrack(courseId) {
     var cid = String(courseId || "").trim();
     if (!cid) return Promise.resolve();
@@ -814,9 +856,9 @@
       }).join("") + '</ul></details>'
     ) : "";
     var noticeHtml = state.campus.cookieKeyMissing
-      ? '<p class="auto-track-notice" role="status">🔑 当前浏览器尚未生成本地密钥，请在「连接设置」重新输入一次教学网密码以恢复自动巡检。</p>'
+      ? '<p class="auto-track-notice" role="status">请在「教学网连接」重新扫码或登录，恢复自动巡检。</p>'
       : (!state.campus.configured
-        ? '<p class="auto-track-notice" role="status">请先在「连接设置」保存教学网账号，即可启用打开网页静默自动巡检。</p>'
+        ? '<p class="auto-track-notice" role="status">请先在「教学网连接」登录，即可启用自动巡检。</p>'
         : '');
     return '<section class="panel auto-track-panel" data-auto-track-panel aria-label="课程自动追踪设置">' +
       '<div class="auto-track-header">' +
@@ -879,12 +921,67 @@
       : state.campus.courses.some(function (c) { return Boolean(c.read_only); });
   }
 
-  function pruneStaleLocalCourses() {
+  function pruneSingleStaleCourse(courseId, title, notesCount) {
+    var cleanId = String(courseId || "").trim();
+    if (!cleanId) return Promise.resolve();
+    var cleanTitle = String(title || cleanId).replace(/\([^()]*学期[^()]*\)$/, "").trim() || cleanId;
+    var count = Number(notesCount || 0);
+    var msg =
+      "确定仅删除「" + cleanTitle + "」的本地课程数据吗？\n\n" +
+      (count > 0
+        ? "⚠️ 该课程包含 " + count + " 份本地笔记/总结，删除后不可恢复，建议先点击「批量导出 PDF 笔记」备份。\n\n"
+        : "") +
+      "仅会删除这 1 门指定课程，其他历史课程与当前学期数据完全保留。";
+    if (typeof window.confirm === "function" && !window.confirm(msg)) {
+      return Promise.resolve();
+    }
     var epoch = accountQuotaEpoch;
-    return requestJson("/api/campus/prune-stale-courses", { method: "POST" }).then(function (result) {
+    return requestJson("/api/campus/prune-stale-courses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ course_ids: [cleanId], confirm: true }),
+    }).then(function (result) {
       if (epoch !== accountQuotaEpoch) return;
       if (!result.ok || !result.body) {
-        showToast((result.body && result.body.detail) || "清理非同步课程失败，请稍后重试。");
+        showToast((result.body && result.body.detail) || "删除指定课程失败，请稍后重试。");
+        return;
+      }
+      var removed = Number(result.body.removed || 0);
+      applyCampusCoursesPayload(result.body);
+      render();
+      showToast(removed > 0 ? "已仅删除指定旧课程「" + cleanTitle + "」。" : "未找到需要删除的指定课程。");
+    }).catch(function () {
+      if (epoch === accountQuotaEpoch) showToast("删除指定课程失败，请稍后重试。");
+    });
+  }
+
+  function pruneStaleLocalCourses() {
+    var stale = state.campus.staleCourses || [];
+    if (!stale.length) {
+      showToast("当前没有可清理的历史/非同步旧课程。");
+      return Promise.resolve();
+    }
+    var totalNotes = stale.reduce(function (acc, item) {
+      return acc + Number((item && item.notes_count) || 0);
+    }, 0);
+    var msg =
+      "确定要一次性删除全部 " + stale.length + " 门非当前教学网的本地旧课程吗？\n\n" +
+      (totalNotes > 0
+        ? "⚠️ 这些课程中共包含 " + totalNotes + " 份本地笔记/总结，删除后无法恢复！建议先点击「批量导出 PDF 笔记」备份，或使用下方列表逐门仅删除指定课程。\n\n"
+        : "删除后将移除这些旧课程的本地课件与目录记录，且无法恢复。\n\n") +
+      "当前学期课程不受影响。";
+    if (typeof window.confirm === "function" && !window.confirm(msg)) {
+      return Promise.resolve();
+    }
+    var epoch = accountQuotaEpoch;
+    return requestJson("/api/campus/prune-stale-courses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delete_all_stale: true, confirm: true }),
+    }).then(function (result) {
+      if (epoch !== accountQuotaEpoch) return;
+      if (!result.ok || !result.body) {
+        showToast((result.body && result.body.detail) || "清理旧课程失败，请稍后重试。");
         return;
       }
       var removed = Number(result.body.removed || 0);
@@ -892,7 +989,7 @@
       render();
       showToast(removed > 0 ? "已清理 " + removed + " 门不同步的本地旧课程。" : "本地课程记录已与教学网保持同步。");
     }).catch(function () {
-      if (epoch === accountQuotaEpoch) showToast("清理非同步课程失败，请稍后重试。");
+      if (epoch === accountQuotaEpoch) showToast("清理旧课程失败，请稍后重试。");
     });
   }
 
@@ -1433,18 +1530,37 @@
       return String(item.title || item.id || "").replace(/\([^()]*学期[^()]*\)$/, "").trim();
     }).filter(Boolean);
     var detailText = stale.length > 0
-      ? "检测到有 " + stale.length + " 门课程记录" + (staleNames.length ? "（" + staleNames.join("、") + (stale.length > 3 ? " 等" : "") + "）" : "") + "与当前教学网不同步。覆盖清理或更新课程目录将直接删除这些旧记录，请先按需导出备份："
-      : "当前教学网课程与已有记录不同步（如换学期或更换教学网账号）。更新课程目录将直接覆盖并删除非当前教学网的旧课程记录，请先导出备份：";
+      ? "本地安全保留了 " + stale.length + " 门历史学期或非当前教学网课程" + (staleNames.length ? "（" + staleNames.join("、") + (stale.length > 3 ? " 等" : "") + "）" : "") + "。日常同步绝不会自动删除你的历史笔记与课件；你可继续查阅/导出 PDF，或仅删除指定旧课程："
+      : "当前存在历史学期或换号前的本地课程记录。日常同步会自动保留这些历史资料，不会覆盖删除；如需清理，建议先导出 PDF 备份：";
+    var staleRows = stale.length > 0
+      ? '<ul class="campus-stale-list" data-stale-course-list>' + stale.map(function (item) {
+          var cid = String(item.id || "");
+          var rawTitle = String(item.title || cid);
+          var cleanTitle = rawTitle.replace(/\([^()]*学期[^()]*\)$/, "").trim() || rawTitle;
+          var term = String(item.term || "").trim();
+          var notesCount = Number(item.notes_count || 0);
+          var metaParts = [];
+          if (term) metaParts.push(term);
+          metaParts.push(notesCount > 0 ? "含 " + notesCount + " 份笔记/总结" : "无已整理笔记");
+          return '<li class="campus-stale-item">' +
+            '<span class="campus-stale-meta"><strong>' + esc(cleanTitle) + '</strong>' +
+            '<span class="campus-stale-badge">' + esc(metaParts.join(" · ")) + '</span></span>' +
+            '<button type="button" class="btn small quiet" data-action="prune-one-stale-course" data-course-id="' + esc(cid) + '" data-course-title="' + esc(cleanTitle) + '" data-notes-count="' + esc(String(notesCount)) + '">仅删除此课</button>' +
+            '</li>';
+        }).join("") + '</ul>'
+      : "";
     return '<div class="campus-export-hint" role="alert" data-campus-export-hint>' +
       '<div class="campus-export-hint-copy">' +
-      '<strong>⚠️ 教学网课程与当前记录不同步，覆盖更新可能会导致数据丢失</strong>' +
+      '<strong>📦 已安全保留历史学期 / 非当前教学网课程（同步不会覆盖删除）</strong>' +
       '<span>' + esc(detailText) + '</span>' +
       '</div>' +
       '<div class="campus-export-hint-actions">' +
       button("批量导出 PDF 笔记 (.zip)", "export-all-notes-pdf", { small: true, quiet: true }) +
       button("打开本地课程目录", "open-local-courses-dir", { small: true, quiet: true }) +
-      (stale.length > 0 ? button("覆盖并清理旧课程", "prune-stale-courses", { small: true, quiet: true }) : "") +
-      '</div></div>';
+      (stale.length > 1 ? button("批量清理全部旧课程", "prune-stale-courses", { small: true, quiet: true }) : "") +
+      '</div>' +
+      staleRows +
+      '</div>';
   }
 
   function campusDashboardScreen() {
@@ -1481,11 +1597,12 @@
         button("查看课程", "open-campus-course", { small: true, quiet: true, attrs: { "data-course": course.id } }) + '</div></article>';
     }).join("");
     var credentials = state.campus.configured && !state.recordings.editingCredentials
-      ? '<p>教学网账号已验证并受本机加密保护。 ' +
+      ? '<p>教学网已连接。登录凭据以明文保存在本机 .env 中。 ' +
+        button("北大 App 扫码刷新", "recording-qr-open", { small: true, primary: true }) + ' ' +
         button("更换账号", "recording-edit-credentials", { small: true, quiet: true }) + ' ' +
-        button("清除本地密钥", "recording-clear-credentials", { small: true, quiet: true }) + '</p>' + campusOverwriteExportHint()
+        button("清除登录凭据", "recording-clear-credentials", { small: true, quiet: true }) + '</p>' + campusOverwriteExportHint()
       : (state.campus.cookieKeyMissing
-          ? '<p class="auto-track-notice" role="status">🔑 当前尚未保存本地凭据密钥，请重新输入一次教学网学号与密码。</p>' + recordingCredentialsForm()
+          ? '<p class="auto-track-notice" role="status">当前登录凭据不可用，请用北大 App 扫码或重新输入学号和密码。</p>' + recordingCredentialsForm()
           : recordingCredentialsForm());
     if (state.view === "campus-account") {
       return breadcrumb([{label:"我的课程", action:"open-dashboard"}, {label:"教学网连接"}]) +

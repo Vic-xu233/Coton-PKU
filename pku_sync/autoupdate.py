@@ -1,25 +1,49 @@
-"""Notify-only GitHub Releases update checks and next-start tool upgrades."""
+"""Local version reporting and opt-in GitHub Releases 4 MB patch updates.
+
+How to enable one-click online patch updates after creating your GitHub repo:
+  1. Set ``RELEASE_REPO = "your-github-username/your-repo-name"`` below
+     (or set environment variable ``PKU_UPDATE_REPO``).
+  2. Upload ``PKU-All-in-One-source.zip`` (produced by ``scripts/build_release.py``)
+     as a Release asset tagged ``vX.Y.Z`` on your GitHub repository.
+  3. Users will automatically see update notices in the sidebar and can apply
+     the lightweight ~4 MB code patch without losing ``.env``, ``data/``, or
+     their installed ``runtime/`` / CUDA libraries.
+
+While ``RELEASE_REPO`` is empty, remote update checks against upstream are
+disabled cleanly so portable users never receive incompatible upgrade prompts.
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version as distribution_version
+import io
 import json
 import logging
 import os
-import subprocess
-from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version as distribution_version
 from pathlib import Path
+import shutil
+import subprocess
+import tomllib
 from typing import Callable
+import zipfile
 
 import httpx
 
+# 建好你的 GitHub 仓库后，把下面改成 "你的用户名/仓库名" 即可开启一键 4MB 在线补丁更新
+RELEASE_REPO = ""
+PATCH_ASSET_NAME = "Coton-source.zip"
+
 GITHUB_RELEASE_URL = (
-    "https://api.github.com/repos/Suiseiseki-2016/PKU-All-in-One/releases/latest"
+    f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest" if RELEASE_REPO else ""
 )
 UPDATE_TIMEOUT_SECONDS = 5.0
 UPGRADE_TIMEOUT_SECONDS = 300.0
 TOOL_NAME = "pku-course-sync"
 LOG = logging.getLogger(__name__)
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_PROTECTED_TOP_LEVEL = frozenset({".env", "data", "runtime", ".coton-venv", ".venv", ".tools", ".git", "dist"})
 
 
 @dataclass(frozen=True)
@@ -35,8 +59,27 @@ class ApplyOutcome:
     version: str | None
 
 
+def _active_release_repo() -> str:
+    return (os.environ.get("PKU_UPDATE_REPO", "").strip() or RELEASE_REPO).strip().strip("/")
+
+
+def _release_api_url() -> str:
+    repo = _active_release_repo()
+    return f"https://api.github.com/repos/{repo}/releases/latest" if repo else ""
+
+
 def installed_version() -> str:
-    """Read the installed package metadata without contacting a service."""
+    """Read version from local pyproject.toml first (works in portable & source modes)."""
+    pyproject = _REPO_ROOT / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            raw = data.get("project", {}).get("version")
+            clean = _normalized_version(raw)
+            if clean:
+                return clean
+        except Exception:
+            pass
     try:
         return distribution_version(TOOL_NAME)
     except PackageNotFoundError:
@@ -59,9 +102,12 @@ def _is_newer(candidate: str, current: str) -> bool:
 
 
 def fetch_release_version() -> str:
-    """Read the public GitHub Releases manifest with a bounded request."""
+    """Read the configured GitHub Releases manifest with a bounded request."""
+    api_url = _release_api_url()
+    if not api_url:
+        raise ValueError("no update repository configured")
     response = httpx.get(
-        GITHUB_RELEASE_URL,
+        api_url,
         headers={"Accept": "application/vnd.github+json"},
         timeout=UPDATE_TIMEOUT_SECONDS,
     )
@@ -70,6 +116,54 @@ def fetch_release_version() -> str:
     if release is None:
         raise ValueError("release manifest has no valid tag_name")
     return release
+
+
+def _apply_portable_source_patch(expected_version: str) -> None:
+    """Download and overlay only code files from Coton-source.zip, preserving user data."""
+    api_url = _release_api_url()
+    if not api_url:
+        raise RuntimeError("未配置更新仓库地址。")
+    meta_resp = httpx.get(
+        api_url,
+        headers={"Accept": "application/vnd.github+json"},
+        timeout=15.0,
+    )
+    meta_resp.raise_for_status()
+    meta = meta_resp.json()
+    assets = meta.get("assets") if isinstance(meta, dict) else None
+    download_url = ""
+    if isinstance(assets, list):
+        for asset in assets:
+            if isinstance(asset, dict) and asset.get("name") == PATCH_ASSET_NAME:
+                download_url = str(asset.get("browser_download_url") or "")
+                break
+    if not download_url:
+        raise RuntimeError(f"Release v{expected_version} 未找到补丁包 {PATCH_ASSET_NAME}。")
+
+    zip_resp = httpx.get(download_url, follow_redirects=True, timeout=UPGRADE_TIMEOUT_SECONDS)
+    zip_resp.raise_for_status()
+
+    with zipfile.ZipFile(io.BytesIO(zip_resp.content), "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            parts = Path(member.filename).parts
+            if len(parts) < 2:
+                continue
+            # Strip top-level archive folder (e.g. "PKU-All-in-One/...")
+            rel = Path(*parts[1:])
+            if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+                continue
+            if rel.parts[0].lower() in _PROTECTED_TOP_LEVEL:
+                continue
+            dest = (_REPO_ROOT / rel).resolve()
+            if not dest.is_relative_to(_REPO_ROOT.resolve()):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(dest.suffix + ".upd")
+            with zf.open(member, "r") as src_f, open(tmp, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+            tmp.replace(dest)
 
 
 class UpdateService:
@@ -88,12 +182,15 @@ class UpdateService:
         self.state_path = state_path
         self._fetcher = fetcher
         self._upgrade_runner = upgrade_runner
-        self.desktop_managed = desktop_managed
+        self.desktop_managed = desktop_managed or (not bool(_active_release_repo()))
         self._last_check: UpdateCheck | None = None
 
     @classmethod
     def from_settings(cls, settings, **kwargs) -> UpdateService:
-        kwargs.setdefault("desktop_managed", os.environ.get("PKU_DESKTOP_APP") == "1")
+        kwargs.setdefault(
+            "desktop_managed",
+            os.environ.get("PKU_DESKTOP_APP") == "1" or (not bool(_active_release_repo())),
+        )
         return cls(
             state_path=Path(settings.data_dir) / "update-pending.json",
             **kwargs,
@@ -120,7 +217,7 @@ class UpdateService:
     def request_apply(self, available_version: str) -> None:
         """Queue an explicit user-requested update for a future process start."""
         if self.desktop_managed:
-            raise ValueError("desktop updates are managed by the signed installer")
+            raise ValueError("updates are managed manually until RELEASE_REPO is configured")
         clean = _normalized_version(available_version)
         if clean is None:
             raise ValueError("invalid update version")
@@ -136,7 +233,7 @@ class UpdateService:
         LOG.info("Update %s requested; it will apply on the next start.", clean)
 
     def apply_pending(self) -> ApplyOutcome:
-        """Run the tool upgrade only during startup, preserving a failed request."""
+        """Apply a queued 4 MB source patch during startup without touching user data."""
         if self.desktop_managed:
             return ApplyOutcome("none", None)
         pending = self._read_state()
@@ -147,15 +244,11 @@ class UpdateService:
             self.state_path.unlink(missing_ok=True)
             return ApplyOutcome("none", None)
         try:
-            self._upgrade_runner(
-                ["uv", "tool", "upgrade", TOOL_NAME],
-                check=True,
-                timeout=UPGRADE_TIMEOUT_SECONDS,
-            )
-        except (subprocess.SubprocessError, OSError, KeyboardInterrupt):
+            _apply_portable_source_patch(requested)
+        except Exception:
             self._write_state({"status": "deferred", "version": requested})
             LOG.warning(
-                "Update %s deferred after upgrade failure; the current version remains runnable.",
+                "Update %s deferred after patch failure; the current version remains runnable.",
                 requested,
             )
             return ApplyOutcome("deferred", requested)
@@ -202,6 +295,8 @@ class UpdateService:
 __all__ = [
     "ApplyOutcome",
     "GITHUB_RELEASE_URL",
+    "PATCH_ASSET_NAME",
+    "RELEASE_REPO",
     "TOOL_NAME",
     "UPDATE_TIMEOUT_SECONDS",
     "UPGRADE_TIMEOUT_SECONDS",

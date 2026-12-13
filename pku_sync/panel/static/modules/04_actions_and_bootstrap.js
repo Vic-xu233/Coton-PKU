@@ -1,5 +1,6 @@
   var imeComposingTarget = null;
   var renderDeferredDuringIme = false;
+  var skipModelCaptureOnce = false;
 
   function render() {
     if (imeComposingTarget && document.activeElement === imeComposingTarget && document.contains(imeComposingTarget)) {
@@ -28,7 +29,11 @@
         }
       : null;
     if (state.view === "models" && typeof captureModelFormToDraft === "function") {
-      captureModelFormToDraft();
+      if (skipModelCaptureOnce) skipModelCaptureOnce = false;
+      else captureModelFormToDraft();
+    }
+    if (state.view !== "campus-account" && qrPollTimer && typeof stopQrLoginPoll === "function") {
+      stopQrLoginPoll(true);
     }
     var sameAccount = renderedAccountEpoch === accountQuotaEpoch &&
       renderedAccountEmail === accountEmail();
@@ -215,8 +220,147 @@
     var normalized = String(backend || "openai").toLowerCase();
     if (["openai", "dashscope", "local"].indexOf(normalized) < 0) normalized = "openai";
     draft.transcription_backend = normalized;
+    var curModel = String(draft.asr_model || "").trim();
+    if (normalized === "dashscope" && (!curModel || curModel === "whisper-1")) {
+      draft.asr_model = "qwen-audio-3.1-asr-flash";
+    } else if (normalized === "openai" && /^(?:qwen|fun-asr)/i.test(curModel)) {
+      draft.asr_model = "whisper-1";
+    }
     if (state.models) state.models.testResult = null;
+    skipModelCaptureOnce = true;
     render();
+    if (normalized === "local" && state.localAsr && !state.localAsr.loaded && !state.localAsr.loading) {
+      inspectLocalAsr(false);
+    }
+  }
+
+  function stopLocalAsrPoll() {
+    if (localAsrPollTimer) {
+      window.clearInterval(localAsrPollTimer);
+      localAsrPollTimer = null;
+    }
+  }
+
+  function applyLocalAsrStatusPayload(body, openInstaller) {
+    if (!body || !state.localAsr) return;
+    if (body.inspection) {
+      state.localAsr.inspection = body.inspection;
+      state.localAsr.loaded = true;
+      var recVar = body.inspection.recommended_variant === "cuda" ? "cuda" : "cpu";
+      if (!state.localAsr.installerOpen) state.localAsr.variant = recVar;
+      if (state.models && state.models.data) {
+        state.models.data.local_asr_available = Boolean(body.inspection.faster_whisper_installed);
+      }
+    } else if (body.gpu) {
+      state.localAsr.inspection = body;
+      state.localAsr.loaded = true;
+      var rec = body.recommended_variant === "cuda" ? "cuda" : "cpu";
+      if (!state.localAsr.installerOpen) state.localAsr.variant = rec;
+      if (state.models && state.models.data) {
+        state.models.data.local_asr_available = Boolean(body.faster_whisper_installed);
+      }
+    }
+    if (body.job) {
+      var prevStatus = state.localAsr.job ? state.localAsr.job.status : "idle";
+      state.localAsr.job = body.job;
+      if (body.job.status === "running") {
+        if (!localAsrPollTimer) {
+          localAsrPollTimer = window.setInterval(pollLocalAsrStatus, 1500);
+        }
+      } else {
+        stopLocalAsrPoll();
+        if (prevStatus === "running" && body.job.status === "done") {
+          showToast(body.job.message || "本地 Whisper 操作已完成。");
+          loadModelSettings();
+        }
+      }
+    }
+    if (openInstaller) {
+      state.localAsr.installerOpen = true;
+      if (state.localAsr.inspection) {
+        state.localAsr.variant = state.localAsr.inspection.recommended_variant === "cuda" ? "cuda" : "cpu";
+      }
+    }
+  }
+
+  function inspectLocalAsr(openInstaller) {
+    if (!state.localAsr) return Promise.resolve();
+    state.localAsr.loading = true;
+    state.localAsr.error = "";
+    render();
+    return requestJson("/api/settings/local-asr/status").then(function (result) {
+      state.localAsr.loading = false;
+      if (!result.ok || !result.body) {
+        state.localAsr.error = (result.body && result.body.detail) || "检测本机显卡与环境失败。";
+        render();
+        return;
+      }
+      applyLocalAsrStatusPayload(result.body, Boolean(openInstaller));
+      render();
+    }).catch(function () {
+      state.localAsr.loading = false;
+      state.localAsr.error = "无法连接到本机硬件检测接口。";
+      render();
+    });
+  }
+
+  function pollLocalAsrStatus() {
+    requestJson("/api/settings/local-asr/status").then(function (result) {
+      if (!result.ok || !result.body) return;
+      applyLocalAsrStatusPayload(result.body, false);
+      render();
+    }).catch(function () {});
+  }
+
+  function startLocalAsrInstall() {
+    if (!state.localAsr) return Promise.resolve();
+    var varEl = document.getElementById("local-asr-variant");
+    var mirEl = document.getElementById("local-asr-mirror");
+    var variant = varEl ? String(varEl.value || "cuda") : (state.localAsr.variant || "cuda");
+    var mirror = mirEl ? String(mirEl.value || "official") : (state.localAsr.mirror || "official");
+    state.localAsr.variant = variant;
+    state.localAsr.mirror = mirror;
+    state.localAsr.installerOpen = false;
+    state.localAsr.error = "";
+    render();
+    return requestJson("/api/settings/local-asr/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ variant: variant, mirror: mirror })
+    }).then(function (result) {
+      if (!result.ok || !result.body) {
+        state.localAsr.error = (result.body && result.body.detail) || "启动安装任务失败。";
+        showToast(state.localAsr.error);
+        render();
+        return;
+      }
+      applyLocalAsrStatusPayload(result.body, false);
+      showToast("已开始后台下载并安装本地 Faster-Whisper，请勿关闭工作台网页。");
+      render();
+    }).catch(function () {
+      state.localAsr.error = "无法启动本地安装任务，请检查服务是否正常运行。";
+      render();
+    });
+  }
+
+  function uninstallLocalAsr() {
+    var managed = state.localAsr && state.localAsr.inspection && state.localAsr.inspection.managed_directory;
+    var message = managed
+      ? "确认卸载 Coton 专用的 Whisper 组件，并删除它下载的模型吗？再次使用需重新下载。其他应用的模型和课程资料将保留。"
+      : "确定卸载本机 Faster-Whisper 与 CUDA 运行库吗？";
+    confirmAction(message).then(function (ok) {
+      if (!ok) return;
+      requestJson("/api/settings/local-asr/uninstall" + (managed ? "?remove_models=true" : ""), { method: "POST" }).then(function (result) {
+        if (!result.ok || !result.body) {
+          showToast((result.body && result.body.detail) || "启动卸载失败。");
+          return;
+        }
+        applyLocalAsrStatusPayload(result.body, false);
+        render();
+      }).catch(function () {
+        showToast("无法启动卸载任务。");
+      });
+    });
   }
 
   function clearModelKey(keyField) {
@@ -338,17 +482,202 @@
     render();
   }
 
+  function stopQrLoginPoll(cancelRemote) {
+    if (qrPollTimer) {
+      window.clearInterval(qrPollTimer);
+      qrPollTimer = null;
+    }
+    qrPollInFlight = false;
+    if (state.qrLogin) {
+      state.qrLogin.polling = false;
+      var activeId = state.qrLogin.qrId;
+      if (cancelRemote && activeId) {
+        state.qrLogin.qrId = "";
+        state.qrLogin.imageUrl = "";
+        if (state.qrLogin.status === "pending" || state.qrLogin.status === "loading") {
+          state.qrLogin.status = "idle";
+          state.qrLogin.message = "";
+        }
+        window.fetch("/api/recordings/qr/" + encodeURIComponent(activeId), { method: "DELETE" }).catch(function () {});
+      }
+    }
+  }
+
+  function pollQrLogin() {
+    if (!state.qrLogin || !state.qrLogin.qrId || state.qrLogin.status !== "pending") {
+      stopQrLoginPoll(false);
+      return;
+    }
+    if (state.view !== "campus-account" || state.qrLogin.mode !== "qr") {
+      stopQrLoginPoll(true);
+      return;
+    }
+    if (state.qrLogin.expiresAt && Date.now() >= state.qrLogin.expiresAt) {
+      stopQrLoginPoll(true);
+      state.qrLogin.status = "expired";
+      state.qrLogin.message = "二维码已过期，请点击「刷新二维码」重新生成。";
+      render();
+      return;
+    }
+    if (qrPollInFlight) return;
+    qrPollInFlight = true;
+    var activeId = state.qrLogin.qrId;
+    var epoch = accountQuotaEpoch;
+    requestJson("/api/recordings/qr/" + encodeURIComponent(activeId) + "/poll").then(function (result) {
+      qrPollInFlight = false;
+      if (epoch !== accountQuotaEpoch || !state.qrLogin || state.qrLogin.qrId !== activeId) return;
+      if (!result.ok || !result.body) {
+        var errMsg = (result.body && result.body.detail) || "扫码状态查询失败，请刷新二维码重试。";
+        if (result.status >= 400 && result.status < 500) {
+          stopQrLoginPoll(false);
+          state.qrLogin.qrId = "";
+          state.qrLogin.imageUrl = "";
+          state.qrLogin.status = "error";
+          state.qrLogin.message = errMsg;
+          render();
+        }
+        return;
+      }
+      var status = result.body.status || "pending";
+      if (status === "confirmed" && result.body.verified === true) {
+        stopQrLoginPoll(false);
+        state.qrLogin.qrId = "";
+        state.qrLogin.imageUrl = "";
+        state.qrLogin.status = "confirmed";
+        state.qrLogin.message = result.body.message || "北大 App 扫码登录成功！";
+        state.recordings.configured = true;
+        state.campus.configured = true;
+        state.campus.cookieKeyMissing = false;
+        state.recordings.editingCredentials = false;
+        state.recordings.credentialsError = "";
+        state.recordings.error = "";
+        showToast(result.body.message || "北大 App 扫码登录成功！已连接教学网。");
+        render();
+        loadCampusCourses().then(function () {
+          if (epoch !== accountQuotaEpoch || window.__uiTest) return;
+          window.setTimeout(function () {
+            if (epoch !== accountQuotaEpoch) return;
+            if ((!state.campus.courses || state.campus.courses.length === 0) &&
+                !state.recordings.syncPending && !state.recordings.backgroundPending &&
+                state.recordings.task.state === "idle" && state.recordings.background.state === "idle") {
+              syncRecordingIndex();
+            }
+          }, 120);
+        });
+        return;
+      }
+      if (status === "expired" || status === "error") {
+        stopQrLoginPoll(false);
+        state.qrLogin.qrId = "";
+        state.qrLogin.imageUrl = "";
+        state.qrLogin.status = status;
+        state.qrLogin.message = result.body.message || "二维码已过期，请点击刷新重新生成。";
+        render();
+        return;
+      }
+      var nextMsg = result.body.message || "请打开「北京大学」App 扫一扫并确认登录…";
+      if (state.qrLogin.message !== nextMsg) {
+        state.qrLogin.message = nextMsg;
+        var statusEl = document.querySelector("[data-qr-status-text]");
+        if (statusEl) statusEl.textContent = nextMsg;
+      }
+    }).catch(function () {
+      qrPollInFlight = false;
+    });
+  }
+
+  function startQrLogin() {
+    if (!state.qrLogin) {
+      state.qrLogin = { mode: "qr", qrId: "", imageUrl: "", status: "idle", message: "", expiresAt: 0, polling: false };
+    }
+    stopQrLoginPoll(true);
+    state.qrLogin.mode = "qr";
+    state.qrLogin.status = "loading";
+    state.qrLogin.message = "正在向北大统一身份认证（iaaa.pku.edu.cn）获取二维码…";
+    state.qrLogin.imageUrl = "";
+    state.qrLogin.qrId = "";
+    state.qrLogin.expiresAt = 0;
+    render();
+    var epoch = accountQuotaEpoch;
+    return requestJson("/api/recordings/qr/start", { method: "POST" }).then(function (result) {
+      if (epoch !== accountQuotaEpoch) return;
+      if (!result.ok || !result.body || !result.body.qr_id) {
+        state.qrLogin.status = "error";
+        state.qrLogin.message = (result.body && result.body.detail) || "获取扫码登录二维码失败，请检查网络后重试。";
+        render();
+        return;
+      }
+      state.qrLogin.qrId = result.body.qr_id;
+      state.qrLogin.imageUrl = result.body.image_url + "?t=" + Date.now();
+      state.qrLogin.status = "pending";
+      state.qrLogin.message = "请打开「北京大学」App 扫一扫并确认登录…";
+      state.qrLogin.expiresAt = Date.now() + ((result.body.expires_in || 180) * 1000);
+      state.qrLogin.polling = true;
+      render();
+      qrPollTimer = window.setInterval(pollQrLogin, 2500);
+    }).catch(function () {
+      if (epoch !== accountQuotaEpoch) return;
+      state.qrLogin.status = "error";
+      state.qrLogin.message = "暂时无法连接本机扫码服务，请稍后重试。";
+      render();
+    });
+  }
+
   function recordingCredentialsForm() {
     var copy = COPY.course.recordings;
     var pending = Boolean(state.recordings.credentialsPending);
     var readonly = pending ? " readonly" : "";
+    var qr = state.qrLogin || { mode: "qr", status: "idle", message: "", imageUrl: "" };
+    var mode = qr.mode === "password" ? "password" : "qr";
+    var switcher = '<div class="login-mode-tabs" role="tablist" aria-label="教学网登录方式">' +
+      '<button type="button" role="tab" class="login-mode-tab' + (mode === "qr" ? ' is-active' : '') +
+      '" aria-selected="' + (mode === "qr" ? 'true' : 'false') + '" data-action="recording-login-mode" data-mode="qr">📱 北大 App 扫码登录（推荐）</button>' +
+      '<button type="button" role="tab" class="login-mode-tab' + (mode === "password" ? ' is-active' : '') +
+      '" aria-selected="' + (mode === "password" ? 'true' : 'false') + '" data-action="recording-login-mode" data-mode="password">🔑 账号密码 / Cookie 登录</button>' +
+      '</div>';
+
+    if (mode === "qr") {
+      var frameContent = "";
+      if (qr.status === "pending" && qr.imageUrl) {
+        frameContent = '<img class="qr-login-img" src="' + esc(qr.imageUrl) + '" alt="北京大学 App 扫码登录二维码" width="188" height="188">';
+      } else if (qr.status === "loading") {
+        frameContent = '<div class="qr-login-placeholder">正在获取官方二维码…</div>';
+      } else if (qr.status === "expired" || qr.status === "error") {
+        frameContent = '<div class="qr-login-placeholder is-warn">' + (qr.status === "expired" ? "二维码已过期" : "获取失败") + '</div>';
+      } else {
+        frameContent = '<div class="qr-login-placeholder">点击下方生成二维码</div>';
+      }
+      var statusClass = qr.status === "error" || qr.status === "expired" ? "qr-login-status is-warn" : "qr-login-status";
+      var btnLabel = qr.status === "loading" ? "正在获取…" : (qr.imageUrl ? "刷新二维码" : "生成北大 App 二维码");
+      return '<div class="recording-credentials qr-login-panel" id="recording-qr-panel">' +
+        switcher +
+        '<div class="campus-trust-callout campus-trust-subtle" data-campus-security-notice style="flex-basis:100%;">' +
+        '<strong>扫码无需输入密码</strong> · ' +
+        '<span>确认后，学号和登录 Cookie 会以明文保存在本机 <code>.env</code> 中。有效的 Cookie 可用于访问账号，请勿分享。</span>' +
+        '</div>' +
+        '<div class="qr-login-body">' +
+          '<div class="qr-login-frame">' + frameContent + '</div>' +
+          '<div class="qr-login-side">' +
+            '<p class="qr-login-title">使用「北京大学」App 扫码登录教学网</p>' +
+            '<p class="' + statusClass + '" role="status" data-qr-status-text>' + esc(qr.message || "点击生成二维码后，用手机「北京大学」App 扫一扫即可完成认证。") + '</p>' +
+            '<div class="credentials-actions">' +
+              button(btnLabel, "recording-qr-start", { primary: true, small: true, disabled: qr.status === "loading" }) +
+              (state.campus.configured ? button("取消", "recording-cancel-credentials", { small: true, quiet: true }) : "") +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        campusOverwriteExportHint(Boolean(state.recordings.editingCredentials)) +
+        '</div>';
+    }
+
     return '<form id="recording-credentials-form" class="recording-credentials" aria-busy="' + pending + '">' +
+      switcher +
       '<div class="campus-trust-callout campus-trust-subtle" data-campus-security-notice style="flex-basis:100%;">' +
-      '<strong>🔒 本机密钥加密保存 · 不上传外部账号平台</strong> · ' +
-      '<span>凭据仅用于本机直连北大教学网并同步课程与回放，随时可一键清除。</span>' +
+      '<strong>登录凭据将以明文保存</strong> · ' +
+      '<span>验证成功后，学号和密码或 Cookie 会写入本机 <code>.env</code>，其他有权读取该文件的程序也能看到。建议在个人电脑上扫码登录。</span>' +
       '</div>' +
       '<label for="recording-username">' + esc(copy.username) + '<input id="recording-username" autocomplete="off" data-lpignore="true" placeholder="学号（如 230001xxxx，勿填邮箱）" required' + readonly + '></label>' +
-      '<label for="recording-password">' + esc(copy.password) + '<input id="recording-password" type="password" autocomplete="new-password" data-lpignore="true" placeholder="北大门户（IAAA）密码" required' + readonly + '></label>' +
+      '<label for="recording-password">' + esc(copy.password) + '<input id="recording-password" type="password" autocomplete="new-password" data-lpignore="true" placeholder="北大门户（IAAA）密码，或粘贴 cookie: ..." required' + readonly + '></label>' +
       '<div class="credentials-actions">' + button(pending ? copy.saving : copy.save, "recording-save-credentials", {
         primary: true, small: true, type: "submit", disabled: pending, attrs: { "aria-busy": String(pending) }
       }) + (state.campus.configured ? button("取消", "recording-cancel-credentials", { small: true, quiet: true, disabled: pending }) : "") + '</div>' +
@@ -780,6 +1109,19 @@
     else if (action === "select-asr-backend") {
       selectAsrBackend(target.dataset.backend);
     }
+    else if (action === "open-local-asr-installer") {
+      inspectLocalAsr(true);
+    }
+    else if (action === "close-local-asr-installer") {
+      if (state.localAsr) state.localAsr.installerOpen = false;
+      render();
+    }
+    else if (action === "start-local-asr-install") {
+      startLocalAsrInstall();
+    }
+    else if (action === "uninstall-local-asr") {
+      uninstallLocalAsr();
+    }
     else if (action === "clear-model-key") {
       clearModelKey(target.dataset.keyField);
     }
@@ -839,11 +1181,15 @@
       state.view = "campus-account";
       render();
       if (state.campus.configured && state.connection.connected && !state.campus.home) loadNotionParents();
-      var settingsPanel = document.querySelector(state.campus.configured ? ".home-setup" : "#recording-credentials-form");
+      var settingsPanel = document.querySelector(state.campus.configured ? ".home-setup" : "#recording-qr-panel, #recording-credentials-form");
       if (settingsPanel) settingsPanel.scrollIntoView({ block: "start" });
       if (!state.campus.configured) {
-        var username = document.getElementById("recording-username");
-        if (username) username.focus();
+        if (state.qrLogin && state.qrLogin.mode === "qr") {
+          if (!state.qrLogin.qrId || state.qrLogin.status !== "pending") startQrLogin();
+        } else {
+          var username = document.getElementById("recording-username");
+          if (username) username.focus();
+        }
       }
     }
     else if (action === "open-campus-course") openCampusCourse(target.dataset.course);
@@ -1065,9 +1411,30 @@
     else if (action === "campus-estimate-duration") estimateCampusDuration(target.dataset.recording);
     else if (action === "campus-review-handbook") reviewCampusHandbook(target);
     else if (action === "campus-open-lecture" && target.dataset.url) openNotionPreview(target.dataset.url);
-    else if (action === "recording-edit-credentials") { state.recordings.editingCredentials = true; render(); }
-    else if (action === "recording-clear-credentials") clearRecordingCredentials();
-    else if (action === "recording-cancel-credentials") { if (state.recordings.credentialsPending) return; state.recordings.editingCredentials = false; state.recordings.credentialsError = ""; render(); }
+    else if (action === "recording-qr-open") {
+      state.recordings.editingCredentials = true;
+      state.qrLogin.mode = "qr";
+      startQrLogin();
+    }
+    else if (action === "recording-qr-start") startQrLogin();
+    else if (action === "recording-login-mode") {
+      var nextMode = target.dataset.mode === "password" ? "password" : "qr";
+      if (state.qrLogin) state.qrLogin.mode = nextMode;
+      if (nextMode === "password") {
+        stopQrLoginPoll(true);
+        render();
+      } else {
+        if (!state.qrLogin.qrId || state.qrLogin.status !== "pending") startQrLogin();
+        else render();
+      }
+    }
+    else if (action === "recording-edit-credentials") {
+      state.recordings.editingCredentials = true;
+      if (state.qrLogin && state.qrLogin.mode === "qr") startQrLogin();
+      else render();
+    }
+    else if (action === "recording-clear-credentials") { stopQrLoginPoll(true); clearRecordingCredentials(); }
+    else if (action === "recording-cancel-credentials") { if (state.recordings.credentialsPending) return; stopQrLoginPoll(true); state.recordings.editingCredentials = false; state.recordings.credentialsError = ""; render(); }
     else if (action === "recording-sync") syncRecordingIndex();
     else if (action === "recording-sync-course") {
       if (target.dataset.course) syncRecordingIndex(target.dataset.course);
@@ -1091,6 +1458,7 @@
     else if (action === "export-local-notes") exportLocalNotesZip();
     else if (action === "open-local-courses-dir") openLocalStoragePath("", "courses_dir");
     else if (action === "prune-stale-courses") pruneStaleLocalCourses();
+    else if (action === "prune-one-stale-course") pruneSingleStaleCourse(target.dataset.courseId || "", target.dataset.courseTitle || "", Number(target.dataset.notesCount || 0));
     else if (action === "local-storage-reveal") openLocalStoragePath(target.dataset.recording || "");
     else if (action === "local-storage-delete-one") deleteOneLocalRecording(target.dataset.recording || "");
     else if (action === "local-storage-clear-all") clearAllLocalRecordings();
@@ -1213,6 +1581,14 @@
     handleLiveSearchInput(event.target);
   });
   document.addEventListener("change", function (event) {
+    if (event.target && event.target.id === "local-asr-variant" && state.localAsr) {
+      state.localAsr.variant = String(event.target.value || "cuda");
+      return;
+    }
+    if (event.target && event.target.id === "local-asr-mirror" && state.localAsr) {
+      state.localAsr.mirror = String(event.target.value || "official");
+      return;
+    }
     if (event.target.matches('[data-auto-track-course-checkbox]')) {
       toggleCourseAutoTrack(event.target.dataset.course);
       return;
@@ -1335,6 +1711,57 @@
       triggerAutoIncrementalSync();
     }
   });
+
+  (function initTabLifecycle() {
+    if (window.__uiTest || typeof window.EventSource !== "function") return;
+    var tabId = "tab_" + Math.random().toString(36).slice(2) + "_" + Date.now().toString(36);
+    var streamUrl = "/api/lifecycle/stream?tab_id=" + encodeURIComponent(tabId);
+    var closeUrl = "/api/lifecycle/close?tab_id=" + encodeURIComponent(tabId);
+    var source = null;
+    var closed = false;
+    function connectStream() {
+      if (source) return;
+      closed = false;
+      try {
+        source = new window.EventSource(streamUrl);
+      } catch (_) {
+        source = null;
+      }
+    }
+    connectStream();
+    function notifyClose() {
+      if (closed) return;
+      closed = true;
+      if (source) {
+        try { source.close(); } catch (_) {}
+        source = null;
+      }
+      if (navigator.sendBeacon) {
+        try { navigator.sendBeacon(closeUrl, ""); } catch (_) {}
+      }
+    }
+    function hasActiveBackgroundWork() {
+      if (state.recordings && state.recordings.task && state.recordings.task.state === "running") return true;
+      if (state.recordings && state.recordings.background && state.recordings.background.state === "running") return true;
+      if (state.recordings && state.recordings.batch && state.recordings.batch.state === "running") return true;
+      if (state.localAsr && state.localAsr.job && state.localAsr.job.status === "running") return true;
+      return false;
+    }
+    window.addEventListener("beforeunload", function (event) {
+      if (hasActiveBackgroundWork()) {
+        event.preventDefault();
+        event.returnValue = "当前仍有课程整理或组件安装任务在运行，关闭网页将终止后台进程。";
+        return event.returnValue;
+      }
+    });
+    window.addEventListener("pagehide", notifyClose);
+    // Safari / WKWebView bfcache restores pages via pageshow without re-running scripts.
+    window.addEventListener("pageshow", function (event) {
+      if (event && event.persisted) {
+        connectStream();
+      }
+    });
+  })();
 
   render();
   loadUpdate().then(render).catch(function () {

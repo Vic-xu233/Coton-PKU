@@ -1,8 +1,18 @@
 .env
+.env.*
+!.env.example
+cookie.txt
+*_api_key.txt
+*.log
+*.pid
 # no trailing slash: the venv may be a symlink to storage outside an
 # iCloud-synced folder (see docs/USER_GUIDE.md §7)
 .venv
+.coton-venv
 .venv-windows-test/
+runtime/
+.tools/
+.build_cache/
 __pycache__/
 *.pyc
 .pytest_cache/

@@ -7,6 +7,7 @@ this file are Chinese.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -28,4 +29,9 @@ def write_env_values(path: Path, values: dict[str, str]) -> Path:
         else:
             text = text.rstrip("\n") + ("\n" if text else "") + line + "\n"
     path.write_text(text, encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
     return path

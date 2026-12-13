@@ -7,6 +7,9 @@
   var toastEl = document.getElementById("toast");
   var toastTimer = null;
   var pollTimer = null;
+  var qrPollTimer = null;
+  var qrPollInFlight = false;
+  var localAsrPollTimer = null;
   var notionParentsRead = null;
   var notionParentsEpoch = 0;
   var accountQuotaEpoch = 0;
@@ -86,6 +89,8 @@
     view: "dashboard",
     campus: { courses: [], course: null, courseCache: {}, courseId: "", loading: false, error: "", configured: false, cookieKeyMissing: false, persistMode: "", home: null, parents: [], parentId: "", catalogAutoStarted: false, parentError: "", query: "", termFilter: "", category: "all", dateQuery: "", materialQuery: "", demoConnection: false, submission: { selectedId: "", draft: null, error: "", form: { submission_mode: "zip", notion_url: "", archive_name: "", code_filename: "", attachments: [] } } },
     recordings: { configured: false, editingCredentials: false, loading: false, syncPending: false, backgroundPending: false, background: { state: "idle" }, batch: { state: "idle" }, error: "", task: { state: "idle" }, taskCourseId: "", noteStrategyByKey: {}, directOss: true },
+    qrLogin: { mode: "qr", qrId: "", imageUrl: "", status: "idle", message: "", expiresAt: 0, polling: false },
+    localAsr: { loading: false, loaded: false, inspection: null, job: null, installerOpen: false, mirror: "official", variant: "cuda", error: "" },
     localRecordings: { open: false, loading: false, saveLocally: false, downloadDir: "", effectiveDir: "", count: 0, totalBytes: 0, items: [] },
     autoTrack: { open: false, enabled: false, trackedCourseIds: [], intervalMinutes: 120, autoOrganizeNewRecordings: true, notesStrategy: "topics", lastCheckedAt: "", lastCheckStatus: "idle", lastCheckSummary: "", nextCheckAt: "", isDue: false, recentEvents: [], busy: false },
     termReview: { courseId: "", recordingId: "", status: "idle", target: null, transcriptSha256: "", videoAvailable: false, confirmed: false, error: "" },
@@ -682,6 +687,43 @@
     });
   }
 
+  function isCourseTracked(courseId) {
+    var cid = String(courseId || "").trim();
+    if (!cid || !state.autoTrack || !Array.isArray(state.autoTrack.trackedCourseIds)) return false;
+    return state.autoTrack.trackedCourseIds.indexOf(cid) >= 0;
+  }
+
+  function formatAutoTrackInterval(minutes) {
+    var mins = Number(minutes) || 120;
+    if (mins >= 60 && mins % 60 === 0) return "每 " + (mins / 60) + " 小时";
+    return "每 " + mins + " 分钟";
+  }
+
+  function applyAutoTrackPayload(payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (!state.autoTrack) {
+      state.autoTrack = {
+        open: false, enabled: false, trackedCourseIds: [], intervalMinutes: 120,
+        autoOrganizeNewRecordings: true, notesStrategy: "topics", lastCheckedAt: "",
+        lastCheckStatus: "idle", lastCheckSummary: "", nextCheckAt: "", isDue: false,
+        recentEvents: [], busy: false
+      };
+    }
+    if (Array.isArray(payload.tracked_course_ids)) {
+      state.autoTrack.trackedCourseIds = payload.tracked_course_ids.map(function (id) { return String(id || "").trim(); }).filter(Boolean);
+    }
+    if (typeof payload.enabled === "boolean") state.autoTrack.enabled = payload.enabled;
+    if (payload.interval_minutes !== undefined) state.autoTrack.intervalMinutes = Number(payload.interval_minutes) || 120;
+    if (typeof payload.auto_organize_new_recordings === "boolean") state.autoTrack.autoOrganizeNewRecordings = payload.auto_organize_new_recordings;
+    if (typeof payload.notes_strategy === "string" && payload.notes_strategy) state.autoTrack.notesStrategy = payload.notes_strategy;
+    if (typeof payload.last_checked_at === "string") state.autoTrack.lastCheckedAt = payload.last_checked_at;
+    if (typeof payload.last_check_status === "string") state.autoTrack.lastCheckStatus = payload.last_check_status;
+    if (typeof payload.last_check_summary === "string") state.autoTrack.lastCheckSummary = payload.last_check_summary;
+    if (typeof payload.next_check_at === "string") state.autoTrack.nextCheckAt = payload.next_check_at;
+    if (typeof payload.is_due === "boolean") state.autoTrack.isDue = payload.is_due;
+    if (Array.isArray(payload.recent_events)) state.autoTrack.recentEvents = payload.recent_events;
+  }
+
   function toggleCourseAutoTrack(courseId) {
     var cid = String(courseId || "").trim();
     if (!cid) return Promise.resolve();
@@ -814,9 +856,9 @@
       }).join("") + '</ul></details>'
     ) : "";
     var noticeHtml = state.campus.cookieKeyMissing
-      ? '<p class="auto-track-notice" role="status">🔑 当前浏览器尚未生成本地密钥，请在「连接设置」重新输入一次教学网密码以恢复自动巡检。</p>'
+      ? '<p class="auto-track-notice" role="status">请在「教学网连接」重新扫码或登录，恢复自动巡检。</p>'
       : (!state.campus.configured
-        ? '<p class="auto-track-notice" role="status">请先在「连接设置」保存教学网账号，即可启用打开网页静默自动巡检。</p>'
+        ? '<p class="auto-track-notice" role="status">请先在「教学网连接」登录，即可启用自动巡检。</p>'
         : '');
     return '<section class="panel auto-track-panel" data-auto-track-panel aria-label="课程自动追踪设置">' +
       '<div class="auto-track-header">' +
@@ -879,12 +921,67 @@
       : state.campus.courses.some(function (c) { return Boolean(c.read_only); });
   }
 
-  function pruneStaleLocalCourses() {
+  function pruneSingleStaleCourse(courseId, title, notesCount) {
+    var cleanId = String(courseId || "").trim();
+    if (!cleanId) return Promise.resolve();
+    var cleanTitle = String(title || cleanId).replace(/\([^()]*学期[^()]*\)$/, "").trim() || cleanId;
+    var count = Number(notesCount || 0);
+    var msg =
+      "确定仅删除「" + cleanTitle + "」的本地课程数据吗？\n\n" +
+      (count > 0
+        ? "⚠️ 该课程包含 " + count + " 份本地笔记/总结，删除后不可恢复，建议先点击「批量导出 PDF 笔记」备份。\n\n"
+        : "") +
+      "仅会删除这 1 门指定课程，其他历史课程与当前学期数据完全保留。";
+    if (typeof window.confirm === "function" && !window.confirm(msg)) {
+      return Promise.resolve();
+    }
     var epoch = accountQuotaEpoch;
-    return requestJson("/api/campus/prune-stale-courses", { method: "POST" }).then(function (result) {
+    return requestJson("/api/campus/prune-stale-courses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ course_ids: [cleanId], confirm: true }),
+    }).then(function (result) {
       if (epoch !== accountQuotaEpoch) return;
       if (!result.ok || !result.body) {
-        showToast((result.body && result.body.detail) || "清理非同步课程失败，请稍后重试。");
+        showToast((result.body && result.body.detail) || "删除指定课程失败，请稍后重试。");
+        return;
+      }
+      var removed = Number(result.body.removed || 0);
+      applyCampusCoursesPayload(result.body);
+      render();
+      showToast(removed > 0 ? "已仅删除指定旧课程「" + cleanTitle + "」。" : "未找到需要删除的指定课程。");
+    }).catch(function () {
+      if (epoch === accountQuotaEpoch) showToast("删除指定课程失败，请稍后重试。");
+    });
+  }
+
+  function pruneStaleLocalCourses() {
+    var stale = state.campus.staleCourses || [];
+    if (!stale.length) {
+      showToast("当前没有可清理的历史/非同步旧课程。");
+      return Promise.resolve();
+    }
+    var totalNotes = stale.reduce(function (acc, item) {
+      return acc + Number((item && item.notes_count) || 0);
+    }, 0);
+    var msg =
+      "确定要一次性删除全部 " + stale.length + " 门非当前教学网的本地旧课程吗？\n\n" +
+      (totalNotes > 0
+        ? "⚠️ 这些课程中共包含 " + totalNotes + " 份本地笔记/总结，删除后无法恢复！建议先点击「批量导出 PDF 笔记」备份，或使用下方列表逐门仅删除指定课程。\n\n"
+        : "删除后将移除这些旧课程的本地课件与目录记录，且无法恢复。\n\n") +
+      "当前学期课程不受影响。";
+    if (typeof window.confirm === "function" && !window.confirm(msg)) {
+      return Promise.resolve();
+    }
+    var epoch = accountQuotaEpoch;
+    return requestJson("/api/campus/prune-stale-courses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delete_all_stale: true, confirm: true }),
+    }).then(function (result) {
+      if (epoch !== accountQuotaEpoch) return;
+      if (!result.ok || !result.body) {
+        showToast((result.body && result.body.detail) || "清理旧课程失败，请稍后重试。");
         return;
       }
       var removed = Number(result.body.removed || 0);
@@ -892,7 +989,7 @@
       render();
       showToast(removed > 0 ? "已清理 " + removed + " 门不同步的本地旧课程。" : "本地课程记录已与教学网保持同步。");
     }).catch(function () {
-      if (epoch === accountQuotaEpoch) showToast("清理非同步课程失败，请稍后重试。");
+      if (epoch === accountQuotaEpoch) showToast("清理旧课程失败，请稍后重试。");
     });
   }
 
@@ -1433,18 +1530,37 @@
       return String(item.title || item.id || "").replace(/\([^()]*学期[^()]*\)$/, "").trim();
     }).filter(Boolean);
     var detailText = stale.length > 0
-      ? "检测到有 " + stale.length + " 门课程记录" + (staleNames.length ? "（" + staleNames.join("、") + (stale.length > 3 ? " 等" : "") + "）" : "") + "与当前教学网不同步。覆盖清理或更新课程目录将直接删除这些旧记录，请先按需导出备份："
-      : "当前教学网课程与已有记录不同步（如换学期或更换教学网账号）。更新课程目录将直接覆盖并删除非当前教学网的旧课程记录，请先导出备份：";
+      ? "本地安全保留了 " + stale.length + " 门历史学期或非当前教学网课程" + (staleNames.length ? "（" + staleNames.join("、") + (stale.length > 3 ? " 等" : "") + "）" : "") + "。日常同步绝不会自动删除你的历史笔记与课件；你可继续查阅/导出 PDF，或仅删除指定旧课程："
+      : "当前存在历史学期或换号前的本地课程记录。日常同步会自动保留这些历史资料，不会覆盖删除；如需清理，建议先导出 PDF 备份：";
+    var staleRows = stale.length > 0
+      ? '<ul class="campus-stale-list" data-stale-course-list>' + stale.map(function (item) {
+          var cid = String(item.id || "");
+          var rawTitle = String(item.title || cid);
+          var cleanTitle = rawTitle.replace(/\([^()]*学期[^()]*\)$/, "").trim() || rawTitle;
+          var term = String(item.term || "").trim();
+          var notesCount = Number(item.notes_count || 0);
+          var metaParts = [];
+          if (term) metaParts.push(term);
+          metaParts.push(notesCount > 0 ? "含 " + notesCount + " 份笔记/总结" : "无已整理笔记");
+          return '<li class="campus-stale-item">' +
+            '<span class="campus-stale-meta"><strong>' + esc(cleanTitle) + '</strong>' +
+            '<span class="campus-stale-badge">' + esc(metaParts.join(" · ")) + '</span></span>' +
+            '<button type="button" class="btn small quiet" data-action="prune-one-stale-course" data-course-id="' + esc(cid) + '" data-course-title="' + esc(cleanTitle) + '" data-notes-count="' + esc(String(notesCount)) + '">仅删除此课</button>' +
+            '</li>';
+        }).join("") + '</ul>'
+      : "";
     return '<div class="campus-export-hint" role="alert" data-campus-export-hint>' +
       '<div class="campus-export-hint-copy">' +
-      '<strong>⚠️ 教学网课程与当前记录不同步，覆盖更新可能会导致数据丢失</strong>' +
+      '<strong>📦 已安全保留历史学期 / 非当前教学网课程（同步不会覆盖删除）</strong>' +
       '<span>' + esc(detailText) + '</span>' +
       '</div>' +
       '<div class="campus-export-hint-actions">' +
       button("批量导出 PDF 笔记 (.zip)", "export-all-notes-pdf", { small: true, quiet: true }) +
       button("打开本地课程目录", "open-local-courses-dir", { small: true, quiet: true }) +
-      (stale.length > 0 ? button("覆盖并清理旧课程", "prune-stale-courses", { small: true, quiet: true }) : "") +
-      '</div></div>';
+      (stale.length > 1 ? button("批量清理全部旧课程", "prune-stale-courses", { small: true, quiet: true }) : "") +
+      '</div>' +
+      staleRows +
+      '</div>';
   }
 
   function campusDashboardScreen() {
@@ -1481,11 +1597,12 @@
         button("查看课程", "open-campus-course", { small: true, quiet: true, attrs: { "data-course": course.id } }) + '</div></article>';
     }).join("");
     var credentials = state.campus.configured && !state.recordings.editingCredentials
-      ? '<p>教学网账号已验证并受本机加密保护。 ' +
+      ? '<p>教学网已连接。登录凭据以明文保存在本机 .env 中。 ' +
+        button("北大 App 扫码刷新", "recording-qr-open", { small: true, primary: true }) + ' ' +
         button("更换账号", "recording-edit-credentials", { small: true, quiet: true }) + ' ' +
-        button("清除本地密钥", "recording-clear-credentials", { small: true, quiet: true }) + '</p>' + campusOverwriteExportHint()
+        button("清除登录凭据", "recording-clear-credentials", { small: true, quiet: true }) + '</p>' + campusOverwriteExportHint()
       : (state.campus.cookieKeyMissing
-          ? '<p class="auto-track-notice" role="status">🔑 当前尚未保存本地凭据密钥，请重新输入一次教学网学号与密码。</p>' + recordingCredentialsForm()
+          ? '<p class="auto-track-notice" role="status">当前登录凭据不可用，请用北大 App 扫码或重新输入学号和密码。</p>' + recordingCredentialsForm()
           : recordingCredentialsForm());
     if (state.view === "campus-account") {
       return breadcrumb([{label:"我的课程", action:"open-dashboard"}, {label:"教学网连接"}]) +
@@ -4367,19 +4484,19 @@
         openai_base_url: data.openai_base_url || "",
         openai_api_key: "",
         clear_openai_api_key: false,
-        notes_model: data.notes_model || "deepseek-chat",
+        notes_model: data.notes_model || "deepseek-flash",
         refine_model: data.refine_model || "",
         notes_strategy: data.notes_strategy === "transcript" ? "transcript" : "topics",
         vision_enabled: data.vision_enabled !== false,
         vision_base_url: data.vision_base_url || "",
         vision_api_key: "",
         clear_vision_api_key: false,
-        vision_model: data.vision_model || "",
-        transcription_backend: data.transcription_backend || "openai",
+        vision_model: data.vision_model || "qwen3-vl-plus",
+        transcription_backend: data.transcription_backend || "dashscope",
         asr_base_url: data.asr_base_url || "",
         asr_api_key: "",
         clear_asr_api_key: false,
-        asr_model: data.asr_model || "whisper-1",
+        asr_model: data.asr_model || "qwen-audio-3.1-asr-flash",
         dashscope_api_key: "",
         clear_dashscope_api_key: false,
         whisper_model: data.whisper_model || "small",
@@ -4442,7 +4559,8 @@
       };
     }
     var backend = String(data.transcription_backend || "openai").toLowerCase();
-    var asrLabel = backend === "dashscope" ? "百炼 Qwen3-ASR"
+    var resolvedAsrModel = (data.resolved && data.resolved.asr_model) || data.asr_model || "qwen3-asr-flash";
+    var asrLabel = backend === "dashscope" ? ("百炼 " + resolvedAsrModel)
       : backend === "local" ? ("Whisper " + (data.whisper_model || "small"))
       : (data.asr_model || "OpenAI 兼容");
     return {
@@ -4507,10 +4625,10 @@
           ? ("当前已配置：" + (data.openai_api_key_masked || "sk-***") + "（留空保持不变）")
           : "请输入 API Key（如 sk-...，Ollama 可留空）");
     var visionKeyHint = draft.clear_vision_api_key
-      ? "将在保存时清除视觉模型 API Key（改回复用主模型）"
+      ? "将在保存时清除视觉模型 API Key"
       : (data.vision_api_key_set
           ? ("已单独配置：" + (data.vision_api_key_masked || "sk-***") + "（留空保持不变）")
-          : "留空则复用上方对话大模型 API Key");
+          : "填入阿里云百炼 API Key（留空且下方已填百炼 Key 时将自动复用）");
     var asrKeyHint = draft.clear_asr_api_key
       ? "将在保存时清除 ASR API Key（改回复用主模型）"
       : (data.asr_api_key_set
@@ -4520,10 +4638,24 @@
       ? "将在保存时清除百炼 API Key"
       : (data.dashscope_api_key_set
           ? ("已配置：" + (data.dashscope_api_key_masked || "sk-***") + "（留空保持不变）")
-          : "请输入阿里云百炼 API Key（sk-...）");
+          : "请输入阿里云百炼 API Key（sk-...，与上方视觉 OCR 可共用同一个 Key）");
 
     var asrBackendPanel = "";
     if (backend === "dashscope") {
+      var dsModelValue = (draft.asr_model && draft.asr_model !== "whisper-1")
+        ? String(draft.asr_model).trim()
+        : "qwen-audio-3.1-asr-flash";
+      var dsPresets = [
+        { id: "qwen-audio-3.1-asr-flash", label: "qwen-audio-3.1-asr-flash（3.1 按 Token 计费，约 ¥0.08/h，推荐）" },
+        { id: "qwen-audio-3.0-asr-flash", label: "qwen-audio-3.0-asr-flash（3.0 原生接口，带词级时间戳）" },
+        { id: "qwen3-asr-flash", label: "qwen3-asr-flash（3.0 兼容接口，按秒计费 ¥0.79/h）" }
+      ];
+      var dsIsPreset = dsPresets.some(function (p) { return p.id === dsModelValue; });
+      var dsOptions = dsPresets.map(function (p) {
+        return '<option value="' + esc(p.id) + '"' + (dsModelValue === p.id ? ' selected' : '') + '>' + esc(p.label) + '</option>';
+      }).join("") + (!dsIsPreset && dsModelValue
+        ? '<option value="' + esc(dsModelValue) + '" selected>' + esc(dsModelValue) + '（自定义）</option>'
+        : "");
       asrBackendPanel =
         '<div class="model-field-grid">' +
         '<div class="model-field">' +
@@ -4533,14 +4665,107 @@
         (data.dashscope_api_key_set && !draft.clear_dashscope_api_key
           ? button("清除已存 Key", "clear-model-key", { small: true, quiet: true, attrs: { "data-key-field": "dashscope_api_key" } })
           : "") +
+        '</div></div>' +
+        '<div class="model-field">' +
+        '<label class="field-label" for="model-asr-model">百炼语音识别模型（ASR_MODEL）</label>' +
+        '<select id="model-asr-model" class="text-input">' + dsOptions + '</select>' +
         '</div>' +
-        '<small class="form-note">调用百炼原生 <code>qwen3-asr-flash</code> 接口，中文课堂识别准确率高，音频分段在内存中流式处理，不落盘永久保存。</small>' +
+        '<div class="model-field">' +
+        '<label class="field-label" for="model-asr-base-url">百炼接口 Base URL（选填）</label>' +
+        '<input id="model-asr-base-url" type="text" class="text-input" autocomplete="off" placeholder="留空默认使用阿里云百炼国内兼容地址" value="' + esc(draft.asr_base_url) + '">' +
         '</div>' +
-        '</div>';
+        '</div>' +
+        '<small class="form-note">支持 <code>qwen-audio-3.1-asr-flash</code>（自动走百炼原生接口并返回词级时间戳，按 Token 计费更省钱）及 <code>qwen3-asr-flash</code> 等版本；音频分段在内存中流式处理，不落盘保存。</small>';
     } else if (backend === "local") {
-      var localBadge = data.local_asr_available
-        ? '<span class="status-badge indexed">✓ 本机已安装 faster-whisper</span>'
-        : '<span class="status-badge urgent">⚠ 本机未安装 faster-whisper（请运行 uv sync --extra local-asr）</span>';
+      var la = state.localAsr || { loading: false, loaded: false, inspection: null, job: null, installerOpen: false, mirror: "official", variant: "cuda", error: "" };
+      var insp = la.inspection;
+      var job = la.job;
+      var jobRunning = Boolean(job && job.status === "running");
+      var gpu = insp && insp.gpu ? insp.gpu : null;
+      var fwReady = insp ? Boolean(insp.faster_whisper_installed) : Boolean(data.local_asr_available);
+      var cudaReady = insp ? Boolean(insp.cuda_ready) : false;
+
+      var localBadge = fwReady
+        ? ('<span class="status-badge indexed">✓ 本机已安装 faster-whisper' + (cudaReady ? '（GPU CUDA 已就绪）' : '（CPU 模式）') + '</span>')
+        : '<span class="status-badge urgent">未安装本机 faster-whisper（选装组件，可点击下方按钮自动检测显卡并一键安装）</span>';
+
+      var gpuSummary = "";
+      if (la.loading && !insp) {
+        gpuSummary = '<p class="form-note">正在检测本机 NVIDIA 显卡与 CUDA 驱动版本…</p>';
+      } else if (insp && insp.summary) {
+        gpuSummary = '<p class="local-asr-summary">' + esc(insp.summary) + '</p>';
+      } else if (la.error) {
+        gpuSummary = '<p class="form-note" role="alert">' + esc(la.error) + '</p>';
+      }
+
+      if (insp && insp.managed_directory) {
+        gpuSummary += '<p class="form-note">Coton 专用组件与模型目录 <code>' + esc(insp.managed_directory) + '</code></p>';
+      }
+      var installerBox = "";
+      if (la.installerOpen && !jobRunning) {
+        var canCuda = Boolean(gpu && gpu.has_nvidia_gpu && gpu.cuda12_supported);
+        var curVariant = la.variant === "cpu" ? "cpu" : (canCuda ? "cuda" : "cpu");
+        var curMirror = la.mirror || "official";
+        var mirrorList = (insp && insp.mirrors) || [
+          { id: "official", label: "官方默认源（PyPI + HuggingFace，适合已配置代理或海外网络）" },
+          { id: "tuna", label: "国内清华镜像（TUNA PyPI + HF-Mirror，适合校园网直连）" },
+          { id: "aliyun", label: "国内阿里云镜像（Aliyun PyPI + HF-Mirror）" }
+        ];
+        var mirrorOpts = mirrorList.map(function (m) {
+          return '<option value="' + esc(m.id) + '"' + (curMirror === m.id ? ' selected' : '') + '>' + esc(m.label) + '</option>';
+        }).join("");
+        var gpuHint = canCuda
+          ? ('检测到 ' + esc(gpu.gpu_name) + '（' + esc(gpu.vram_gb) + ' GB 显存，驱动支持 CUDA ' + esc(gpu.driver_cuda_version) + '），无需另装系统 CUDA Toolkit。')
+          : (gpu && gpu.has_nvidia_gpu && gpu.driver_too_old
+              ? ('检测到 ' + esc(gpu.gpu_name) + '，但驱动仅支持 CUDA ' + esc(gpu.driver_cuda_version) + '（需 ≥ 12.0），建议先升级显卡驱动或改选 CPU 版。')
+              : '未检测到 NVIDIA 独立显卡，建议安装轻量 CPU 版，或切换上方「阿里云百炼 3.1 ASR」。');
+        installerBox =
+          '<div class="local-asr-installer" role="region" aria-label="安装本地 Whisper 与 CUDA 加速">' +
+          '<p class="local-asr-installer-title">按需安装本地 Faster-Whisper（请选择版本与下载网络源）</p>' +
+          '<p class="form-note">' + gpuHint + '</p>' +
+          '<div class="model-field-grid">' +
+          '<div class="model-field"><label class="field-label" for="local-asr-variant">安装版本</label>' +
+          '<select id="local-asr-variant" class="text-input">' +
+          '<option value="cuda"' + (curVariant === "cuda" ? ' selected' : '') + (canCuda ? '' : ' disabled') + '>CUDA 12 GPU 加速版（约 500 MB，含 cuBLAS/cuDNN 运行库）</option>' +
+          '<option value="cpu"' + (curVariant === "cpu" ? ' selected' : '') + '>轻量 CPU 版（约 120 MB，无独显可用）</option>' +
+          '</select></div>' +
+          '<div class="model-field"><label class="field-label" for="local-asr-mirror">下载网络源（按你的网络环境选择）</label>' +
+          '<select id="local-asr-mirror" class="text-input">' + mirrorOpts + '</select></div>' +
+          '</div>' +
+          '<div class="local-asr-installer-actions">' +
+          button("确认下载并安装", "start-local-asr-install", { primary: true, small: true }) +
+          button("取消", "close-local-asr-installer", { small: true, quiet: true }) +
+          '</div></div>';
+      }
+
+      var jobPanel = "";
+      if (job && job.status && job.status !== "idle") {
+        var barPct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+        var jobCls = job.status === "error" ? "local-asr-job is-err" : (job.status === "done" ? "local-asr-job is-ok" : "local-asr-job");
+        var logsMarkup = (job.logs && job.logs.length)
+          ? '<details class="local-asr-logs"><summary>查看安装输出日志（最近 ' + job.logs.length + ' 行）</summary><pre>' + esc(job.logs.join("\n")) + '</pre></details>'
+          : "";
+        jobPanel =
+          '<div class="' + jobCls + '" role="status">' +
+          '<div class="local-asr-job-head"><strong>' + esc(job.stage || (jobRunning ? "正在安装…" : "")) + '</strong><span>' + esc(barPct) + '%</span></div>' +
+          (jobRunning ? '<div class="local-asr-bar"><div class="local-asr-bar-fill" style="width:' + barPct + '%"></div></div>' : '') +
+          '<p class="local-asr-job-msg">' + esc(job.message || "") + '</p>' +
+          logsMarkup +
+          '</div>';
+      }
+
+      var installBtnLabel = cudaReady
+        ? "重新检测 / 切换版本"
+        : (fwReady ? "检测显卡并安装 GPU CUDA 加速" : "检测显卡并一键安装本地 Whisper");
+      if (insp && insp.managed_directory) {
+        installBtnLabel = fwReady ? "重新安装本地 Whisper" : "安装本地 Whisper（CPU）";
+      }
+      var localActions =
+        '<div class="local-asr-actions">' +
+        button(la.loading ? "正在检测显卡…" : installBtnLabel, "open-local-asr-installer", { primary: !cudaReady, small: true, disabled: Boolean(jobRunning || la.loading) }) +
+        (fwReady ? button("卸载本地 Whisper（释放空间）", "uninstall-local-asr", { small: true, quiet: true, disabled: Boolean(jobRunning) }) : "") +
+        '</div>';
+
       var whisperModels = ["tiny", "base", "small", "medium", "large-v3"].map(function (m) {
         return '<option value="' + m + '"' + (draft.whisper_model === m ? ' selected' : '') + '>' + m + '</option>';
       }).join("");
@@ -4551,7 +4776,13 @@
         return '<option value="' + c + '"' + (draft.whisper_compute_type === c ? ' selected' : '') + '>' + c + '</option>';
       }).join("");
       asrBackendPanel =
+        '<div class="local-asr-card">' +
         '<div class="model-local-status">' + localBadge + '</div>' +
+        gpuSummary +
+        localActions +
+        installerBox +
+        jobPanel +
+        '</div>' +
         '<div class="model-field-grid model-field-grid-3">' +
         '<div class="model-field"><label class="field-label" for="model-whisper-model">Whisper 模型尺寸</label>' +
         '<select id="model-whisper-model" class="text-input">' + whisperModels + '</select></div>' +
@@ -4580,24 +4811,20 @@
 
     return breadcrumb([{ label: "我的课程", action: "open-dashboard" }, { label: "模型配置" }]) +
       '<div class="topline"><div><h1 class="page-title">' + esc(copy.title || "模型配置（BYOK）") + '</h1>' +
-      '<p class="page-desc">' + esc(copy.subtitle || "自由配置您自己的大模型、视觉识别与语音转写服务。所有 API Key 仅保存于本机 .env 文件。") + '</p></div></div>' +
+      '<p class="page-desc">' + esc(copy.subtitle || "保存后，API Key 会以明文写入本机 .env，方便下次使用。请勿分享该文件。") + '</p></div></div>' +
       '<div class="campus-trust-callout" data-byok-security-note>' +
-      '<strong>🔑 本地直连 · 开源无账号</strong> · ' +
-      '<span>' + esc(copy.security_note || "请求直接从本机发往您配置的 API 服务商或本地模型，不经过任何第三方中转服务器。") + '</span>' +
+      '<strong>使用云端模型前</strong> · ' +
+      '<span>' + esc(copy.security_note || "测试前请核对接口地址。云端服务会收到所需的音频、图片或文字，并可能按用量计费。") + '</span>' +
       '</div>' +
       (loading ? '<section class="panel" role="status">正在读取当前本机 .env 模型配置…</section>' : '') +
       (state.models && state.models.error ? '<p class="form-note" role="alert">' + esc(state.models.error) + '</p>' : '') +
       '<form id="models-config-form" class="models-config-form" data-models-form>' +
-      '<section class="panel model-config-section" data-model-presets-box>' +
-      '<div class="model-section-head"><div><h2>1 · 快速选择模型服务商预设</h2><p class="form-note">一键填入接口地址与推荐模型，不会清空您已填的独立密钥。</p></div></div>' +
-      '<div class="model-presets-row">' + (presetButtons || '<span class="form-note">连接面板后将显示可用服务商预设。</span>') + '</div>' +
-      '</section>' +
       '<section class="panel model-config-section" data-model-llm-card>' +
-      '<div class="model-section-head"><div><h2>2 · 对话大模型（课堂笔记 · 精细整理 · 导图自测 · AI 问答）</h2></div>' +
+      '<div class="model-section-head"><div><h2>1 · 对话大模型（课堂笔记 · 精细整理 · 导图自测 · AI 问答）</h2></div>' +
       '<span class="nav-status-pill ' + (data.llm_configured ? 'is-ready' : 'is-pending') + '">' + (data.llm_configured ? '✓ 已配置' : '待配置') + '</span></div>' +
       '<div class="model-field-grid">' +
-      '<div class="model-field"><label class="field-label" for="model-openai-base-url">API Base URL（OpenAI 兼容接口）</label>' +
-      '<input id="model-openai-base-url" type="text" class="text-input" autocomplete="off" placeholder="点击上方预设自动填充服务商 /v1 地址" value="' + esc(draft.openai_base_url) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-openai-base-url">API Base URL（默认 DeepSeek，更换服务商可手动修改）</label>' +
+      '<input id="model-openai-base-url" type="text" class="text-input" autocomplete="off" placeholder="默认已填 DeepSeek 地址，切换其他模型可手动修改" value="' + esc(draft.openai_base_url) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-openai-api-key">API Key</label>' +
       '<div class="model-secret-row">' +
       '<input id="model-openai-api-key" type="password" class="text-input" autocomplete="new-password" placeholder="' + esc(openaiKeyHint) + '" value="' + esc(draft.openai_api_key) + '">' +
@@ -4606,9 +4833,9 @@
         : "") +
       '</div></div>' +
       '<div class="model-field"><label class="field-label" for="model-notes-model">主模型（NOTES_MODEL）</label>' +
-      '<input id="model-notes-model" type="text" class="text-input" autocomplete="off" placeholder="deepseek-chat / gpt-4o / qwen-plus" value="' + esc(draft.notes_model) + '"></div>' +
+      '<input id="model-notes-model" type="text" class="text-input" autocomplete="off" placeholder="deepseek-flash / deepseek-v4-pro / qwen-plus" value="' + esc(draft.notes_model) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-refine-model">精细整理专用模型（选填，REFINE_MODEL）</label>' +
-      '<input id="model-refine-model" type="text" class="text-input" autocomplete="off" placeholder="留空则默认复用主模型（可填推理/长文本强模型如 deepseek-reasoner）" value="' + esc(draft.refine_model) + '"></div>' +
+      '<input id="model-refine-model" type="text" class="text-input" autocomplete="off" placeholder="留空则默认复用主模型（可填推理强模型如 deepseek-v4-pro）" value="' + esc(draft.refine_model) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-notes-strategy">默认笔记生成模式</label>' +
       '<select id="model-notes-strategy" class="text-input">' +
       '<option value="topics"' + (draft.notes_strategy === "topics" ? ' selected' : '') + '>按知识点模块精讲（推荐）</option>' +
@@ -4621,22 +4848,22 @@
       modelTestResultBanner("llm") +
       '</section>' +
       '<section class="panel model-config-section" data-model-vision-card>' +
-      '<div class="model-section-head"><div><h2>3 · 黑板板书与课件视觉识别（VLM OCR）</h2></div>' +
+      '<div class="model-section-head"><div><h2>2 · 黑板板书与课件视觉识别（VLM OCR）</h2></div>' +
       '<span class="nav-status-pill ' + (!draft.vision_enabled ? 'is-muted' : data.vision_configured ? 'is-ready' : 'is-pending') + '">' +
       (!draft.vision_enabled ? '已关闭' : data.vision_configured ? '✓ 可用' : '待配置') + '</span></div>' +
       '<label class="model-toggle-label"><input id="model-vision-enabled" type="checkbox"' + (draft.vision_enabled ? ' checked' : '') + '> <span>启用多模态视觉模型提取课堂黑板手写板书与数学公式（关闭则仅依赖语音转写 + PDF 课件文本）</span></label>' +
       '<div class="model-field-grid">' +
-      '<div class="model-field"><label class="field-label" for="model-vision-base-url">视觉模型 Base URL（选填）</label>' +
-      '<input id="model-vision-base-url" type="text" class="text-input" autocomplete="off" placeholder="留空则复用主模型 Base URL" value="' + esc(draft.vision_base_url) + '"></div>' +
-      '<div class="model-field"><label class="field-label" for="model-vision-api-key">视觉模型 API Key（选填）</label>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-base-url">视觉模型 Base URL（默认阿里云百炼，更换可手改）</label>' +
+      '<input id="model-vision-base-url" type="text" class="text-input" autocomplete="off" placeholder="默认已填阿里云百炼地址，更换其他服务商可手动修改" value="' + esc(draft.vision_base_url) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-api-key">视觉模型 API Key（与下方百炼 ASR 可共用）</label>' +
       '<div class="model-secret-row">' +
       '<input id="model-vision-api-key" type="password" class="text-input" autocomplete="new-password" placeholder="' + esc(visionKeyHint) + '" value="' + esc(draft.vision_api_key) + '">' +
       (data.vision_api_key_set && !draft.clear_vision_api_key
         ? button("清除已存 Key", "clear-model-key", { small: true, quiet: true, attrs: { "data-key-field": "vision_api_key" } })
         : "") +
       '</div></div>' +
-      '<div class="model-field"><label class="field-label" for="model-vision-model">视觉模型名称（选填）</label>' +
-      '<input id="model-vision-model" type="text" class="text-input" autocomplete="off" placeholder="如 qwen3-vl-plus / gpt-4o-mini（留空则复用主模型）" value="' + esc(draft.vision_model) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-model">视觉模型名称</label>' +
+      '<input id="model-vision-model" type="text" class="text-input" autocomplete="off" placeholder="默认 qwen3-vl-plus（更换其他服务商可手动修改）" value="' + esc(draft.vision_model) + '"></div>' +
       '</div>' +
       '<div class="model-section-actions">' +
       button(testing === "vision" ? "正在测试视觉模型…" : "测试视觉模型连接", "test-model-connection", { small: true, quiet: true, disabled: Boolean(testing || saving || !draft.vision_enabled), attrs: { "data-target": "vision" } }) +
@@ -4644,12 +4871,12 @@
       modelTestResultBanner("vision") +
       '</section>' +
       '<section class="panel model-config-section" data-model-asr-card>' +
-      '<div class="model-section-head"><div><h2>4 · 课堂回放语音转写（ASR）</h2></div>' +
+      '<div class="model-section-head"><div><h2>3 · 课堂回放语音转写（ASR）</h2></div>' +
       '<span class="nav-status-pill ' + (data.asr_configured ? 'is-ready' : 'is-pending') + '">' + (data.asr_configured ? '✓ 已配置' : '待配置') + '</span></div>' +
       '<div class="model-asr-tabs" role="tablist" aria-label="语音转写后端">' +
-      button("OpenAI 兼容接口", "select-asr-backend", { small: true, primary: backend === "openai", quiet: backend !== "openai", attrs: { "data-backend": "openai" } }) +
       button("阿里云百炼（推荐中文）", "select-asr-backend", { small: true, primary: backend === "dashscope", quiet: backend !== "dashscope", attrs: { "data-backend": "dashscope" } }) +
       button("本机 Faster-Whisper", "select-asr-backend", { small: true, primary: backend === "local", quiet: backend !== "local", attrs: { "data-backend": "local" } }) +
+      button("OpenAI 兼容接口", "select-asr-backend", { small: true, primary: backend === "openai", quiet: backend !== "openai", attrs: { "data-backend": "openai" } }) +
       '</div>' +
       asrBackendPanel +
       '<div class="model-section-actions">' +
@@ -4659,7 +4886,7 @@
       '</section>' +
       '<div class="model-save-bar">' +
       button(saving ? "正在写入 .env…" : "保存模型配置并应用", "save-model-settings", { primary: true, disabled: Boolean(saving) }) +
-      '<span class="form-note">保存后立即写入本机 <code>.env</code> 文件并热更新运行实例，无需重启服务。</span>' +
+      '<span class="form-note">密钥以明文保存。留空会保留原值，删除时请先点「清除已存 Key」再保存。</span>' +
       '</div>' +
       '</form>';
   }
@@ -4718,6 +4945,15 @@
     });
   }
 
+  function supportCard() {
+    return (
+      '<div class="sidebar-support-card" data-block="tech-support">' +
+      '<div class="sidebar-support-title">技术支持</div>' +
+      '<p class="sidebar-support-text">如遇使用问题，可联系 <a href="mailto:coton2026@126.com">coton2026@126.com</a></p>' +
+      '</div>'
+    );
+  }
+
   function shell(content) {
     var modelInfo = modelReadinessInfo();
     var modelPill = (!modelInfo.loaded && state.models && state.models.loading)
@@ -4747,6 +4983,7 @@
       '</nav><div class="sidebar-spacer"></div>' +
       activeModelSummaryCard("desktop") +
       updateCard() +
+      supportCard() +
       '</aside><header class="mobile-topbar"><div class="mobile-topbar-left">' +
       '<button type="button" class="mobile-overview" data-nav="dashboard" data-action="open-dashboard" aria-label="' +
       esc(COPY.nav.dashboard) +
@@ -4765,7 +5002,7 @@
       button(COPY.nav.mcp_hub || "AI 接入 (MCP)", "open-mcp-hub", { small: true, quiet: true }) +
       button(COPY.nav.campus_account || "教学网连接", "campus-account-settings", { small: true, quiet: true }) +
       '</div>' +
-      activeModelSummaryCard("mobile") + updateCard() +
+      activeModelSummaryCard("mobile") + updateCard() + supportCard() +
       '</div></details></header>' +
       '<main class="main"><div class="main-inner">' +
       content +
@@ -5066,6 +5303,7 @@
   }
   var imeComposingTarget = null;
   var renderDeferredDuringIme = false;
+  var skipModelCaptureOnce = false;
 
   function render() {
     if (imeComposingTarget && document.activeElement === imeComposingTarget && document.contains(imeComposingTarget)) {
@@ -5094,7 +5332,11 @@
         }
       : null;
     if (state.view === "models" && typeof captureModelFormToDraft === "function") {
-      captureModelFormToDraft();
+      if (skipModelCaptureOnce) skipModelCaptureOnce = false;
+      else captureModelFormToDraft();
+    }
+    if (state.view !== "campus-account" && qrPollTimer && typeof stopQrLoginPoll === "function") {
+      stopQrLoginPoll(true);
     }
     var sameAccount = renderedAccountEpoch === accountQuotaEpoch &&
       renderedAccountEmail === accountEmail();
@@ -5281,8 +5523,147 @@
     var normalized = String(backend || "openai").toLowerCase();
     if (["openai", "dashscope", "local"].indexOf(normalized) < 0) normalized = "openai";
     draft.transcription_backend = normalized;
+    var curModel = String(draft.asr_model || "").trim();
+    if (normalized === "dashscope" && (!curModel || curModel === "whisper-1")) {
+      draft.asr_model = "qwen-audio-3.1-asr-flash";
+    } else if (normalized === "openai" && /^(?:qwen|fun-asr)/i.test(curModel)) {
+      draft.asr_model = "whisper-1";
+    }
     if (state.models) state.models.testResult = null;
+    skipModelCaptureOnce = true;
     render();
+    if (normalized === "local" && state.localAsr && !state.localAsr.loaded && !state.localAsr.loading) {
+      inspectLocalAsr(false);
+    }
+  }
+
+  function stopLocalAsrPoll() {
+    if (localAsrPollTimer) {
+      window.clearInterval(localAsrPollTimer);
+      localAsrPollTimer = null;
+    }
+  }
+
+  function applyLocalAsrStatusPayload(body, openInstaller) {
+    if (!body || !state.localAsr) return;
+    if (body.inspection) {
+      state.localAsr.inspection = body.inspection;
+      state.localAsr.loaded = true;
+      var recVar = body.inspection.recommended_variant === "cuda" ? "cuda" : "cpu";
+      if (!state.localAsr.installerOpen) state.localAsr.variant = recVar;
+      if (state.models && state.models.data) {
+        state.models.data.local_asr_available = Boolean(body.inspection.faster_whisper_installed);
+      }
+    } else if (body.gpu) {
+      state.localAsr.inspection = body;
+      state.localAsr.loaded = true;
+      var rec = body.recommended_variant === "cuda" ? "cuda" : "cpu";
+      if (!state.localAsr.installerOpen) state.localAsr.variant = rec;
+      if (state.models && state.models.data) {
+        state.models.data.local_asr_available = Boolean(body.faster_whisper_installed);
+      }
+    }
+    if (body.job) {
+      var prevStatus = state.localAsr.job ? state.localAsr.job.status : "idle";
+      state.localAsr.job = body.job;
+      if (body.job.status === "running") {
+        if (!localAsrPollTimer) {
+          localAsrPollTimer = window.setInterval(pollLocalAsrStatus, 1500);
+        }
+      } else {
+        stopLocalAsrPoll();
+        if (prevStatus === "running" && body.job.status === "done") {
+          showToast(body.job.message || "本地 Whisper 操作已完成。");
+          loadModelSettings();
+        }
+      }
+    }
+    if (openInstaller) {
+      state.localAsr.installerOpen = true;
+      if (state.localAsr.inspection) {
+        state.localAsr.variant = state.localAsr.inspection.recommended_variant === "cuda" ? "cuda" : "cpu";
+      }
+    }
+  }
+
+  function inspectLocalAsr(openInstaller) {
+    if (!state.localAsr) return Promise.resolve();
+    state.localAsr.loading = true;
+    state.localAsr.error = "";
+    render();
+    return requestJson("/api/settings/local-asr/status").then(function (result) {
+      state.localAsr.loading = false;
+      if (!result.ok || !result.body) {
+        state.localAsr.error = (result.body && result.body.detail) || "检测本机显卡与环境失败。";
+        render();
+        return;
+      }
+      applyLocalAsrStatusPayload(result.body, Boolean(openInstaller));
+      render();
+    }).catch(function () {
+      state.localAsr.loading = false;
+      state.localAsr.error = "无法连接到本机硬件检测接口。";
+      render();
+    });
+  }
+
+  function pollLocalAsrStatus() {
+    requestJson("/api/settings/local-asr/status").then(function (result) {
+      if (!result.ok || !result.body) return;
+      applyLocalAsrStatusPayload(result.body, false);
+      render();
+    }).catch(function () {});
+  }
+
+  function startLocalAsrInstall() {
+    if (!state.localAsr) return Promise.resolve();
+    var varEl = document.getElementById("local-asr-variant");
+    var mirEl = document.getElementById("local-asr-mirror");
+    var variant = varEl ? String(varEl.value || "cuda") : (state.localAsr.variant || "cuda");
+    var mirror = mirEl ? String(mirEl.value || "official") : (state.localAsr.mirror || "official");
+    state.localAsr.variant = variant;
+    state.localAsr.mirror = mirror;
+    state.localAsr.installerOpen = false;
+    state.localAsr.error = "";
+    render();
+    return requestJson("/api/settings/local-asr/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ variant: variant, mirror: mirror })
+    }).then(function (result) {
+      if (!result.ok || !result.body) {
+        state.localAsr.error = (result.body && result.body.detail) || "启动安装任务失败。";
+        showToast(state.localAsr.error);
+        render();
+        return;
+      }
+      applyLocalAsrStatusPayload(result.body, false);
+      showToast("已开始后台下载并安装本地 Faster-Whisper，请勿关闭工作台网页。");
+      render();
+    }).catch(function () {
+      state.localAsr.error = "无法启动本地安装任务，请检查服务是否正常运行。";
+      render();
+    });
+  }
+
+  function uninstallLocalAsr() {
+    var managed = state.localAsr && state.localAsr.inspection && state.localAsr.inspection.managed_directory;
+    var message = managed
+      ? "确认卸载 Coton 专用的 Whisper 组件，并删除它下载的模型吗？再次使用需重新下载。其他应用的模型和课程资料将保留。"
+      : "确定卸载本机 Faster-Whisper 与 CUDA 运行库吗？";
+    confirmAction(message).then(function (ok) {
+      if (!ok) return;
+      requestJson("/api/settings/local-asr/uninstall" + (managed ? "?remove_models=true" : ""), { method: "POST" }).then(function (result) {
+        if (!result.ok || !result.body) {
+          showToast((result.body && result.body.detail) || "启动卸载失败。");
+          return;
+        }
+        applyLocalAsrStatusPayload(result.body, false);
+        render();
+      }).catch(function () {
+        showToast("无法启动卸载任务。");
+      });
+    });
   }
 
   function clearModelKey(keyField) {
@@ -5404,17 +5785,202 @@
     render();
   }
 
+  function stopQrLoginPoll(cancelRemote) {
+    if (qrPollTimer) {
+      window.clearInterval(qrPollTimer);
+      qrPollTimer = null;
+    }
+    qrPollInFlight = false;
+    if (state.qrLogin) {
+      state.qrLogin.polling = false;
+      var activeId = state.qrLogin.qrId;
+      if (cancelRemote && activeId) {
+        state.qrLogin.qrId = "";
+        state.qrLogin.imageUrl = "";
+        if (state.qrLogin.status === "pending" || state.qrLogin.status === "loading") {
+          state.qrLogin.status = "idle";
+          state.qrLogin.message = "";
+        }
+        window.fetch("/api/recordings/qr/" + encodeURIComponent(activeId), { method: "DELETE" }).catch(function () {});
+      }
+    }
+  }
+
+  function pollQrLogin() {
+    if (!state.qrLogin || !state.qrLogin.qrId || state.qrLogin.status !== "pending") {
+      stopQrLoginPoll(false);
+      return;
+    }
+    if (state.view !== "campus-account" || state.qrLogin.mode !== "qr") {
+      stopQrLoginPoll(true);
+      return;
+    }
+    if (state.qrLogin.expiresAt && Date.now() >= state.qrLogin.expiresAt) {
+      stopQrLoginPoll(true);
+      state.qrLogin.status = "expired";
+      state.qrLogin.message = "二维码已过期，请点击「刷新二维码」重新生成。";
+      render();
+      return;
+    }
+    if (qrPollInFlight) return;
+    qrPollInFlight = true;
+    var activeId = state.qrLogin.qrId;
+    var epoch = accountQuotaEpoch;
+    requestJson("/api/recordings/qr/" + encodeURIComponent(activeId) + "/poll").then(function (result) {
+      qrPollInFlight = false;
+      if (epoch !== accountQuotaEpoch || !state.qrLogin || state.qrLogin.qrId !== activeId) return;
+      if (!result.ok || !result.body) {
+        var errMsg = (result.body && result.body.detail) || "扫码状态查询失败，请刷新二维码重试。";
+        if (result.status >= 400 && result.status < 500) {
+          stopQrLoginPoll(false);
+          state.qrLogin.qrId = "";
+          state.qrLogin.imageUrl = "";
+          state.qrLogin.status = "error";
+          state.qrLogin.message = errMsg;
+          render();
+        }
+        return;
+      }
+      var status = result.body.status || "pending";
+      if (status === "confirmed" && result.body.verified === true) {
+        stopQrLoginPoll(false);
+        state.qrLogin.qrId = "";
+        state.qrLogin.imageUrl = "";
+        state.qrLogin.status = "confirmed";
+        state.qrLogin.message = result.body.message || "北大 App 扫码登录成功！";
+        state.recordings.configured = true;
+        state.campus.configured = true;
+        state.campus.cookieKeyMissing = false;
+        state.recordings.editingCredentials = false;
+        state.recordings.credentialsError = "";
+        state.recordings.error = "";
+        showToast(result.body.message || "北大 App 扫码登录成功！已连接教学网。");
+        render();
+        loadCampusCourses().then(function () {
+          if (epoch !== accountQuotaEpoch || window.__uiTest) return;
+          window.setTimeout(function () {
+            if (epoch !== accountQuotaEpoch) return;
+            if ((!state.campus.courses || state.campus.courses.length === 0) &&
+                !state.recordings.syncPending && !state.recordings.backgroundPending &&
+                state.recordings.task.state === "idle" && state.recordings.background.state === "idle") {
+              syncRecordingIndex();
+            }
+          }, 120);
+        });
+        return;
+      }
+      if (status === "expired" || status === "error") {
+        stopQrLoginPoll(false);
+        state.qrLogin.qrId = "";
+        state.qrLogin.imageUrl = "";
+        state.qrLogin.status = status;
+        state.qrLogin.message = result.body.message || "二维码已过期，请点击刷新重新生成。";
+        render();
+        return;
+      }
+      var nextMsg = result.body.message || "请打开「北京大学」App 扫一扫并确认登录…";
+      if (state.qrLogin.message !== nextMsg) {
+        state.qrLogin.message = nextMsg;
+        var statusEl = document.querySelector("[data-qr-status-text]");
+        if (statusEl) statusEl.textContent = nextMsg;
+      }
+    }).catch(function () {
+      qrPollInFlight = false;
+    });
+  }
+
+  function startQrLogin() {
+    if (!state.qrLogin) {
+      state.qrLogin = { mode: "qr", qrId: "", imageUrl: "", status: "idle", message: "", expiresAt: 0, polling: false };
+    }
+    stopQrLoginPoll(true);
+    state.qrLogin.mode = "qr";
+    state.qrLogin.status = "loading";
+    state.qrLogin.message = "正在向北大统一身份认证（iaaa.pku.edu.cn）获取二维码…";
+    state.qrLogin.imageUrl = "";
+    state.qrLogin.qrId = "";
+    state.qrLogin.expiresAt = 0;
+    render();
+    var epoch = accountQuotaEpoch;
+    return requestJson("/api/recordings/qr/start", { method: "POST" }).then(function (result) {
+      if (epoch !== accountQuotaEpoch) return;
+      if (!result.ok || !result.body || !result.body.qr_id) {
+        state.qrLogin.status = "error";
+        state.qrLogin.message = (result.body && result.body.detail) || "获取扫码登录二维码失败，请检查网络后重试。";
+        render();
+        return;
+      }
+      state.qrLogin.qrId = result.body.qr_id;
+      state.qrLogin.imageUrl = result.body.image_url + "?t=" + Date.now();
+      state.qrLogin.status = "pending";
+      state.qrLogin.message = "请打开「北京大学」App 扫一扫并确认登录…";
+      state.qrLogin.expiresAt = Date.now() + ((result.body.expires_in || 180) * 1000);
+      state.qrLogin.polling = true;
+      render();
+      qrPollTimer = window.setInterval(pollQrLogin, 2500);
+    }).catch(function () {
+      if (epoch !== accountQuotaEpoch) return;
+      state.qrLogin.status = "error";
+      state.qrLogin.message = "暂时无法连接本机扫码服务，请稍后重试。";
+      render();
+    });
+  }
+
   function recordingCredentialsForm() {
     var copy = COPY.course.recordings;
     var pending = Boolean(state.recordings.credentialsPending);
     var readonly = pending ? " readonly" : "";
+    var qr = state.qrLogin || { mode: "qr", status: "idle", message: "", imageUrl: "" };
+    var mode = qr.mode === "password" ? "password" : "qr";
+    var switcher = '<div class="login-mode-tabs" role="tablist" aria-label="教学网登录方式">' +
+      '<button type="button" role="tab" class="login-mode-tab' + (mode === "qr" ? ' is-active' : '') +
+      '" aria-selected="' + (mode === "qr" ? 'true' : 'false') + '" data-action="recording-login-mode" data-mode="qr">📱 北大 App 扫码登录（推荐）</button>' +
+      '<button type="button" role="tab" class="login-mode-tab' + (mode === "password" ? ' is-active' : '') +
+      '" aria-selected="' + (mode === "password" ? 'true' : 'false') + '" data-action="recording-login-mode" data-mode="password">🔑 账号密码 / Cookie 登录</button>' +
+      '</div>';
+
+    if (mode === "qr") {
+      var frameContent = "";
+      if (qr.status === "pending" && qr.imageUrl) {
+        frameContent = '<img class="qr-login-img" src="' + esc(qr.imageUrl) + '" alt="北京大学 App 扫码登录二维码" width="188" height="188">';
+      } else if (qr.status === "loading") {
+        frameContent = '<div class="qr-login-placeholder">正在获取官方二维码…</div>';
+      } else if (qr.status === "expired" || qr.status === "error") {
+        frameContent = '<div class="qr-login-placeholder is-warn">' + (qr.status === "expired" ? "二维码已过期" : "获取失败") + '</div>';
+      } else {
+        frameContent = '<div class="qr-login-placeholder">点击下方生成二维码</div>';
+      }
+      var statusClass = qr.status === "error" || qr.status === "expired" ? "qr-login-status is-warn" : "qr-login-status";
+      var btnLabel = qr.status === "loading" ? "正在获取…" : (qr.imageUrl ? "刷新二维码" : "生成北大 App 二维码");
+      return '<div class="recording-credentials qr-login-panel" id="recording-qr-panel">' +
+        switcher +
+        '<div class="campus-trust-callout campus-trust-subtle" data-campus-security-notice style="flex-basis:100%;">' +
+        '<strong>扫码无需输入密码</strong> · ' +
+        '<span>确认后，学号和登录 Cookie 会以明文保存在本机 <code>.env</code> 中。有效的 Cookie 可用于访问账号，请勿分享。</span>' +
+        '</div>' +
+        '<div class="qr-login-body">' +
+          '<div class="qr-login-frame">' + frameContent + '</div>' +
+          '<div class="qr-login-side">' +
+            '<p class="qr-login-title">使用「北京大学」App 扫码登录教学网</p>' +
+            '<p class="' + statusClass + '" role="status" data-qr-status-text>' + esc(qr.message || "点击生成二维码后，用手机「北京大学」App 扫一扫即可完成认证。") + '</p>' +
+            '<div class="credentials-actions">' +
+              button(btnLabel, "recording-qr-start", { primary: true, small: true, disabled: qr.status === "loading" }) +
+              (state.campus.configured ? button("取消", "recording-cancel-credentials", { small: true, quiet: true }) : "") +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        campusOverwriteExportHint(Boolean(state.recordings.editingCredentials)) +
+        '</div>';
+    }
+
     return '<form id="recording-credentials-form" class="recording-credentials" aria-busy="' + pending + '">' +
+      switcher +
       '<div class="campus-trust-callout campus-trust-subtle" data-campus-security-notice style="flex-basis:100%;">' +
-      '<strong>🔒 本机密钥加密保存 · 不上传外部账号平台</strong> · ' +
-      '<span>凭据仅用于本机直连北大教学网并同步课程与回放，随时可一键清除。</span>' +
+      '<strong>登录凭据将以明文保存</strong> · ' +
+      '<span>验证成功后，学号和密码或 Cookie 会写入本机 <code>.env</code>，其他有权读取该文件的程序也能看到。建议在个人电脑上扫码登录。</span>' +
       '</div>' +
       '<label for="recording-username">' + esc(copy.username) + '<input id="recording-username" autocomplete="off" data-lpignore="true" placeholder="学号（如 230001xxxx，勿填邮箱）" required' + readonly + '></label>' +
-      '<label for="recording-password">' + esc(copy.password) + '<input id="recording-password" type="password" autocomplete="new-password" data-lpignore="true" placeholder="北大门户（IAAA）密码" required' + readonly + '></label>' +
+      '<label for="recording-password">' + esc(copy.password) + '<input id="recording-password" type="password" autocomplete="new-password" data-lpignore="true" placeholder="北大门户（IAAA）密码，或粘贴 cookie: ..." required' + readonly + '></label>' +
       '<div class="credentials-actions">' + button(pending ? copy.saving : copy.save, "recording-save-credentials", {
         primary: true, small: true, type: "submit", disabled: pending, attrs: { "aria-busy": String(pending) }
       }) + (state.campus.configured ? button("取消", "recording-cancel-credentials", { small: true, quiet: true, disabled: pending }) : "") + '</div>' +
@@ -5846,6 +6412,19 @@
     else if (action === "select-asr-backend") {
       selectAsrBackend(target.dataset.backend);
     }
+    else if (action === "open-local-asr-installer") {
+      inspectLocalAsr(true);
+    }
+    else if (action === "close-local-asr-installer") {
+      if (state.localAsr) state.localAsr.installerOpen = false;
+      render();
+    }
+    else if (action === "start-local-asr-install") {
+      startLocalAsrInstall();
+    }
+    else if (action === "uninstall-local-asr") {
+      uninstallLocalAsr();
+    }
     else if (action === "clear-model-key") {
       clearModelKey(target.dataset.keyField);
     }
@@ -5905,11 +6484,15 @@
       state.view = "campus-account";
       render();
       if (state.campus.configured && state.connection.connected && !state.campus.home) loadNotionParents();
-      var settingsPanel = document.querySelector(state.campus.configured ? ".home-setup" : "#recording-credentials-form");
+      var settingsPanel = document.querySelector(state.campus.configured ? ".home-setup" : "#recording-qr-panel, #recording-credentials-form");
       if (settingsPanel) settingsPanel.scrollIntoView({ block: "start" });
       if (!state.campus.configured) {
-        var username = document.getElementById("recording-username");
-        if (username) username.focus();
+        if (state.qrLogin && state.qrLogin.mode === "qr") {
+          if (!state.qrLogin.qrId || state.qrLogin.status !== "pending") startQrLogin();
+        } else {
+          var username = document.getElementById("recording-username");
+          if (username) username.focus();
+        }
       }
     }
     else if (action === "open-campus-course") openCampusCourse(target.dataset.course);
@@ -6131,9 +6714,30 @@
     else if (action === "campus-estimate-duration") estimateCampusDuration(target.dataset.recording);
     else if (action === "campus-review-handbook") reviewCampusHandbook(target);
     else if (action === "campus-open-lecture" && target.dataset.url) openNotionPreview(target.dataset.url);
-    else if (action === "recording-edit-credentials") { state.recordings.editingCredentials = true; render(); }
-    else if (action === "recording-clear-credentials") clearRecordingCredentials();
-    else if (action === "recording-cancel-credentials") { if (state.recordings.credentialsPending) return; state.recordings.editingCredentials = false; state.recordings.credentialsError = ""; render(); }
+    else if (action === "recording-qr-open") {
+      state.recordings.editingCredentials = true;
+      state.qrLogin.mode = "qr";
+      startQrLogin();
+    }
+    else if (action === "recording-qr-start") startQrLogin();
+    else if (action === "recording-login-mode") {
+      var nextMode = target.dataset.mode === "password" ? "password" : "qr";
+      if (state.qrLogin) state.qrLogin.mode = nextMode;
+      if (nextMode === "password") {
+        stopQrLoginPoll(true);
+        render();
+      } else {
+        if (!state.qrLogin.qrId || state.qrLogin.status !== "pending") startQrLogin();
+        else render();
+      }
+    }
+    else if (action === "recording-edit-credentials") {
+      state.recordings.editingCredentials = true;
+      if (state.qrLogin && state.qrLogin.mode === "qr") startQrLogin();
+      else render();
+    }
+    else if (action === "recording-clear-credentials") { stopQrLoginPoll(true); clearRecordingCredentials(); }
+    else if (action === "recording-cancel-credentials") { if (state.recordings.credentialsPending) return; stopQrLoginPoll(true); state.recordings.editingCredentials = false; state.recordings.credentialsError = ""; render(); }
     else if (action === "recording-sync") syncRecordingIndex();
     else if (action === "recording-sync-course") {
       if (target.dataset.course) syncRecordingIndex(target.dataset.course);
@@ -6157,6 +6761,7 @@
     else if (action === "export-local-notes") exportLocalNotesZip();
     else if (action === "open-local-courses-dir") openLocalStoragePath("", "courses_dir");
     else if (action === "prune-stale-courses") pruneStaleLocalCourses();
+    else if (action === "prune-one-stale-course") pruneSingleStaleCourse(target.dataset.courseId || "", target.dataset.courseTitle || "", Number(target.dataset.notesCount || 0));
     else if (action === "local-storage-reveal") openLocalStoragePath(target.dataset.recording || "");
     else if (action === "local-storage-delete-one") deleteOneLocalRecording(target.dataset.recording || "");
     else if (action === "local-storage-clear-all") clearAllLocalRecordings();
@@ -6279,6 +6884,14 @@
     handleLiveSearchInput(event.target);
   });
   document.addEventListener("change", function (event) {
+    if (event.target && event.target.id === "local-asr-variant" && state.localAsr) {
+      state.localAsr.variant = String(event.target.value || "cuda");
+      return;
+    }
+    if (event.target && event.target.id === "local-asr-mirror" && state.localAsr) {
+      state.localAsr.mirror = String(event.target.value || "official");
+      return;
+    }
     if (event.target.matches('[data-auto-track-course-checkbox]')) {
       toggleCourseAutoTrack(event.target.dataset.course);
       return;
@@ -6401,6 +7014,57 @@
       triggerAutoIncrementalSync();
     }
   });
+
+  (function initTabLifecycle() {
+    if (window.__uiTest || typeof window.EventSource !== "function") return;
+    var tabId = "tab_" + Math.random().toString(36).slice(2) + "_" + Date.now().toString(36);
+    var streamUrl = "/api/lifecycle/stream?tab_id=" + encodeURIComponent(tabId);
+    var closeUrl = "/api/lifecycle/close?tab_id=" + encodeURIComponent(tabId);
+    var source = null;
+    var closed = false;
+    function connectStream() {
+      if (source) return;
+      closed = false;
+      try {
+        source = new window.EventSource(streamUrl);
+      } catch (_) {
+        source = null;
+      }
+    }
+    connectStream();
+    function notifyClose() {
+      if (closed) return;
+      closed = true;
+      if (source) {
+        try { source.close(); } catch (_) {}
+        source = null;
+      }
+      if (navigator.sendBeacon) {
+        try { navigator.sendBeacon(closeUrl, ""); } catch (_) {}
+      }
+    }
+    function hasActiveBackgroundWork() {
+      if (state.recordings && state.recordings.task && state.recordings.task.state === "running") return true;
+      if (state.recordings && state.recordings.background && state.recordings.background.state === "running") return true;
+      if (state.recordings && state.recordings.batch && state.recordings.batch.state === "running") return true;
+      if (state.localAsr && state.localAsr.job && state.localAsr.job.status === "running") return true;
+      return false;
+    }
+    window.addEventListener("beforeunload", function (event) {
+      if (hasActiveBackgroundWork()) {
+        event.preventDefault();
+        event.returnValue = "当前仍有课程整理或组件安装任务在运行，关闭网页将终止后台进程。";
+        return event.returnValue;
+      }
+    });
+    window.addEventListener("pagehide", notifyClose);
+    // Safari / WKWebView bfcache restores pages via pageshow without re-running scripts.
+    window.addEventListener("pageshow", function (event) {
+      if (event && event.persisted) {
+        connectStream();
+      }
+    });
+  })();
 
   render();
   loadUpdate().then(render).catch(function () {

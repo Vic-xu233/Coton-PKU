@@ -86,6 +86,11 @@ class ModelTestRequest(BaseModel):
     overrides: ModelSettingsUpdate | None = None
 
 
+class LocalAsrInstallRequest(BaseModel):
+    variant: str = "cuda"
+    mirror: str = "official"
+
+
 def _clone_settings(settings: object) -> object:
     if hasattr(settings, "model_copy"):
         return settings.model_copy()
@@ -268,6 +273,7 @@ def create_app(
     from .connection_api import add_connection_routes
     from .student_ui import add_student_ui_routes
     from .external_navigation import add_external_navigation_routes
+    from .lifecycle import add_lifecycle_routes
     from .recordings_api import RecordingWorkManager, add_recording_routes
     from .course_tracker import AutoTrackScheduler
     from .assignment_workflow import add_assignment_routes
@@ -283,6 +289,28 @@ def create_app(
     recording_manager = RecordingWorkManager(settings)
     recording_manager.platform_service = platform_service
     app.state.recording_manager = recording_manager
+
+    def _has_active_background_work() -> bool:
+        try:
+            st = recording_manager.state()
+            if (
+                st.get("state") == "running"
+                or (st.get("background_sync") or {}).get("state") == "running"
+                or (st.get("batch_organize") or {}).get("state") == "running"
+            ):
+                return True
+        except Exception:
+            pass
+        try:
+            from ..local_asr_installer import is_install_running
+
+            if is_install_running():
+                return True
+        except Exception:
+            pass
+        return False
+
+    add_lifecycle_routes(app, is_busy=_has_active_background_work)
 
     demo_connection = (
         isinstance(connection_service.provider, FakeConnectionProvider)
@@ -354,6 +382,40 @@ def create_app(
         res = _ai_provider.test_connection(candidate, target=target)
         detail = str(res.get("detail") or "")
         return {**res, "message": detail}
+
+    @app.get("/api/settings/local-asr/inspect")
+    def inspect_local_asr_endpoint() -> dict:
+        from ..local_asr_installer import inspect_local_asr
+
+        return inspect_local_asr()
+
+    @app.get("/api/settings/local-asr/status")
+    def local_asr_status_endpoint() -> dict:
+        from ..local_asr_installer import get_install_status
+
+        return get_install_status()
+
+    @app.post("/api/settings/local-asr/install")
+    def install_local_asr_endpoint(body: LocalAsrInstallRequest) -> dict:
+        from ..local_asr_installer import start_local_asr_install
+
+        try:
+            return start_local_asr_install(
+                variant=body.variant,
+                mirror=body.mirror,
+                settings=settings,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    @app.post("/api/settings/local-asr/uninstall")
+    def uninstall_local_asr_endpoint(remove_models: bool = False) -> dict:
+        from ..local_asr_installer import start_local_asr_uninstall
+
+        try:
+            return start_local_asr_uninstall(remove_models=remove_models)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
 
     @app.get("/api/mcp/download-material")
     def mcp_download_material_endpoint(request: Request):

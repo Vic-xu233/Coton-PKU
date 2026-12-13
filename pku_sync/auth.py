@@ -75,6 +75,75 @@ class CampusLoginRejected(RuntimeError):
     """IAAA refused the supplied credentials; never include its private response."""
 
 
+COOKIE_AUTH_SENTINEL = "__cookie_auth__"
+_COOKIE_VERIFY_PATH = "/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1"
+
+
+def is_cookie_input(value: str) -> bool:
+    raw = str(value or "").strip()
+    return raw == COOKIE_AUTH_SENTINEL or raw.lower().startswith("cookie:")
+
+
+def extract_cookie_header(raw: str) -> str:
+    text = str(raw or "").strip().replace("\r", "").replace("\n", "")
+    if text.lower().startswith("cookie:"):
+        text = text.split(":", 1)[1].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1].strip()
+    return text
+
+
+def parse_cookie_pairs(raw: str) -> tuple[tuple[str, str], ...]:
+    cleaned = extract_cookie_header(raw)
+    pairs: list[tuple[str, str]] = []
+    for chunk in cleaned.split(";"):
+        part = chunk.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if name:
+            pairs.append((name, value))
+    return tuple(pairs)
+
+
+def _build_cookie_session(raw_cookie: str, *, verify: bool = False) -> httpx.Client:
+    """Create a Blackboard client using user-supplied browser cookies scoped strictly to course.pku.edu.cn."""
+    pairs = parse_cookie_pairs(raw_cookie)
+    if not pairs:
+        raise CampusLoginRejected(
+            "教学网 Cookie 格式无效：请在已登录的 course.pku.edu.cn 页面 F12 → Network 复制完整 Cookie 请求头，并以 cookie: 开头粘贴。"
+        )
+    client = new_client()
+    for name, value in pairs:
+        client.cookies.set(name, value, domain=_BB_HOST, path="/")
+    if verify:
+        try:
+            resp = client.get(_COOKIE_VERIFY_PATH)
+            final_host = (resp.url.host or "").lower()
+            final_path = (resp.url.path or "").lower()
+            body_head = resp.text[:4000].lower()
+            if (
+                resp.status_code in (401, 403)
+                or final_host != _BB_HOST
+                or "/webapps/login" in final_path
+                or "bb-sso-bblearn" in final_path
+                or "iaaa.pku.edu.cn" in final_host
+                or ('name="user_id"' in body_head and 'name="password"' in body_head)
+            ):
+                client.close()
+                raise CampusLoginRejected(
+                    "教学网浏览器 Cookie 无效或已过期：请确认浏览器中已登录 course.pku.edu.cn 且能看到课程页面，再重新复制最新 Cookie。"
+                )
+        except CampusLoginRejected:
+            raise
+        except Exception:
+            client.close()
+            raise
+    return client
+
+
 def _encrypt_password(password: str, public_key_pem: str) -> str:
     key = load_pem_public_key(public_key_pem.encode())
     assert isinstance(key, RSAPublicKey)
@@ -443,6 +512,7 @@ def get_session(
     password: str = "",
     *,
     use_cache: bool = True,
+    verify_cookie: bool = False,
 ) -> httpx.Client:
     """Authenticate with IAAA and return a client holding a Blackboard session.
 
@@ -458,8 +528,21 @@ def get_session(
     purely in memory per credential pair and automatically refreshed via IAAA
     if Blackboard rejects them early (HTTP 401 or redirect back to login).
     """
+    explicit_pwd = str(password or "").strip()
+    if explicit_pwd and explicit_pwd.lower().startswith("cookie:"):
+        return _build_cookie_session(explicit_pwd, verify=verify_cookie)
+
+    stored_cookie = str(getattr(settings, "pku_bb_cookie", "") or "").strip()
+    if stored_cookie and (not explicit_pwd or explicit_pwd == COOKIE_AUTH_SENTINEL):
+        return _build_cookie_session(stored_cookie, verify=verify_cookie)
+
+    if explicit_pwd == COOKIE_AUTH_SENTINEL:
+        raise CampusLoginRejected("未检测到有效的教学网浏览器 Cookie，请重新粘贴 cookie: ...")
+
     user = (username or getattr(settings, "pku_username", "") or "").strip()
     pwd = password or getattr(settings, "pku_password", "") or ""
+    if pwd == COOKIE_AUTH_SENTINEL:
+        raise CampusLoginRejected("未检测到有效的教学网浏览器 Cookie，请重新粘贴 cookie: ...")
     ttl = _session_cache_ttl()
     cache_key = _cache_key(user, pwd) if (user and pwd) else ""
 
@@ -530,24 +613,35 @@ def iaaa_authenticate(
         raise RuntimeError(f"无法获取北大统一身份认证公钥，请稍后重试（Failed to fetch IAAA public key: {key_data}）")
 
     encrypted_pwd = _encrypt_password(pwd, key_data["key"])
+    key_version = str(key_data.get("version") or "").strip()
+
+    form_data = {
+        "appid": appid,
+        "userName": user,
+        "password": encrypted_pwd,
+        "randCode": "",
+        "smsCode": "",
+        "otpCode": "",
+        "remTrustChk": "false",
+        "redirUrl": redir_url,
+    }
+    if key_version:
+        form_data["keyVersion"] = key_version
 
     login_resp = client.post(
         f"{IAAA_BASE}/iaaa/oauthlogin.do",
-        data={
-            "appid": appid,
-            "userName": user,
-            "password": encrypted_pwd,
-            "randCode": "",
-            "smsCode": "",
-            "otpCode": "",
-            "redirUrl": redir_url,
-        },
+        data=form_data,
     )
     login_resp.raise_for_status()
     payload = login_resp.json()
     if not payload.get("success"):
+        err = payload.get("errors") if isinstance(payload, dict) else None
+        code = str(err.get("code") or "").strip() if isinstance(err, dict) else ""
+        msg = str(err.get("msg") or "").strip() if isinstance(err, dict) else ""
+        detail = " / ".join(part for part in (code, msg) if part)
+        reason = f"（IAAA 返回：{detail}）" if detail else ""
         raise CampusLoginRejected(
-            "教学网登录被拒绝：请确认账号填写的是纯学号（不含 @stu.pku.edu.cn 邮箱后缀），且密码为北大统一身份认证（IAAA 门户）密码而非本站登录密码；如需额外验证，请先到统一身份认证页面完成验证后再试。"
+            f"教学网登录被拒绝{reason}：请确认账号填写的是纯学号（不含 @stu.pku.edu.cn 邮箱后缀），且密码为北大统一身份认证（IAAA 门户）密码；如触发验证码或二次验证，也可在密码框直接粘贴 cookie: <从已登录的 course.pku.edu.cn 复制的 Cookie> 跳过密码登录。"
         )
     return payload["token"]
 

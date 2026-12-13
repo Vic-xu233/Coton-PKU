@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     # --- PKU Blackboard / IAAA credentials (stored locally in .env) ---
     pku_username: str = ""
     pku_password: str = ""
+    pku_bb_cookie: str = ""
+
+    def model_post_init(self, __context) -> None:
+        if self.pku_bb_cookie.strip() and not self.pku_password.strip():
+            self.pku_password = "__cookie_auth__"
+            if not self.pku_username.strip():
+                self.pku_username = "cookie-session"
 
     data_dir: Path = Path("data")
 
@@ -42,7 +49,7 @@ class Settings(BaseSettings):
     # --- BYOK Text LLM (notes, refined handouts, summary, quiz, grading, logic map) ---
     openai_base_url: str = "https://api.deepseek.com/v1"
     openai_api_key: str = ""
-    notes_model: str = "deepseek-chat"
+    notes_model: str = "deepseek-flash"
     refine_model: str = ""  # Empty = reuse notes_model
     notes_strategy: Literal["transcript", "topics"] = "topics"
     notes_merge_model: str = ""
@@ -59,22 +66,23 @@ class Settings(BaseSettings):
     llm_model: str = ""  # Empty = falls back to notes_model
     llm_timeout: int = 600
 
-    # --- BYOK Vision VLM (optional blackboard & slide OCR; empty fields inherit LLM config) ---
+    # --- BYOK Vision VLM (optional blackboard & slide OCR; defaults to Aliyun Bailian Qwen-VL) ---
     vision_enabled: bool = True
-    vision_base_url: str = ""
+    vision_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     vision_api_key: str = ""
-    vision_model: str = ""
+    vision_model: str = "qwen3-vl-plus"
 
     # --- BYOK Speech-to-Text ASR ("openai" | "dashscope" | "local") ---
-    transcription_backend: str = "openai"
+    transcription_backend: str = "dashscope"
     asr_base_url: str = ""
     asr_api_key: str = ""
-    asr_model: str = "whisper-1"
+    asr_model: str = "qwen-audio-3.1-asr-flash"
     dashscope_api_key: str = ""
 
     whisper_model: str = "small"
     whisper_device: str = "auto"
     whisper_compute_type: str = "auto"
+    whisper_language: str = "auto"
 
     # --- Optional Notion Sync ---
     agent_host: str = "claude"

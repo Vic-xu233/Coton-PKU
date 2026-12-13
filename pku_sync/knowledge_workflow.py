@@ -483,13 +483,30 @@ def _plan_payload(title, original, courseware, identity, model, context, policy=
     return None, bool(courseware)
 
 
+_OCR_GLOSSARY_LOCATOR = "ocr-glossary"
+
+
+def _glossary_courseware_indices(courseware):
+    return [
+        idx for idx, page in enumerate(courseware or ())
+        if isinstance(page, dict)
+        and page.get("locator") == _OCR_GLOSSARY_LOCATOR
+        and page.get("text")
+        and page.get("status") != "unreadable"
+    ]
+
+
 def _match_unit_courseware(rows, courseware, limit=3):
+    glossary_idxs = _glossary_courseware_indices(courseware)
     text = "".join(r.get("text", "") for r in rows if isinstance(r, dict))
     grams = {text[i:i + 2] for i in range(len(text) - 1) if not text[i:i + 2].isspace()}
     if not grams:
-        return []
+        return list(glossary_idxs)
     scored = []
+    glossary_set = set(glossary_idxs)
     for index, page in enumerate(courseware):
+        if index in glossary_set:
+            continue
         body = page.get("text", "") if isinstance(page, dict) else ""
         if not body or page.get("status") == "unreadable":
             continue
@@ -498,7 +515,7 @@ def _match_unit_courseware(rows, courseware, limit=3):
         if overlap > 0:
             scored.append((-overlap, index))
     scored.sort()
-    return [index for _, index in scored[:limit]]
+    return glossary_idxs + [index for _, index in scored[:limit]]
 
 
 def _unit_fits(title, original, unit, index, courseware, identity, model, context, policy=POLICY,
@@ -533,6 +550,9 @@ def _fit_units(title, original, units, courseware, identity, model, context=None
             if attach_courseware and courseware and not unit.get("courseware_indices")
             else list(unit.get("courseware_indices") or [])
         )
+        glossary_idxs = _glossary_courseware_indices(courseware)
+        if glossary_idxs:
+            cw_candidates = list(dict.fromkeys([*glossary_idxs, *cw_candidates]))
         candidate = {**unit, "courseware_indices": cw_candidates}
         if _unit_fits(title, original, candidate, len(fitted), courseware, identity, model, context,
                       policy, reserve_bytes=2048 if attach_courseware else 0):

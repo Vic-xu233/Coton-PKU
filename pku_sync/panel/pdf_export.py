@@ -283,14 +283,33 @@ def _clean_math(text: str, *, preserve_inline_markers: bool = False) -> str:
     s = re.sub(r"<mention-page\s+url=\"(https?://[^\s\"<>]+)\"\s*/>", r"关联页面 (\1)", s)
     s = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", r"[课堂画面：\1]", s)
     s = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 (\2)", s)
+    s = re.sub(r"\\left\s*\\\}", "}", s)
+    s = re.sub(r"\\left\s*\\\{", "{", s)
+    s = re.sub(r"\\right\s*\\\}", "}", s)
+    s = re.sub(r"\\right\s*\\\{", "{", s)
+    s = re.sub(r"\\(?:left|right)\s*\\\|", "‖", s)
+    s = re.sub(r"\\(?:left|right)\s*\.", "", s)
+    s = re.sub(r"\\(?:left|right)\s*([()\[\]|])", r"\1", s)
+    s = re.sub(r"\\(?:Bigg?|bigg?)[lr]?\s*([()\[\]|.])", lambda m: "" if m.group(1) == "." else m.group(1), s)
+    s = re.sub(r"\\(?:quad|qquad)\b", "  ", s)
+    s = re.sub(r"\\[,;:]", " ", s)
+    s = s.replace("\\!", "")
     s = re.sub(r"\\not\s*\\equiv", "≠", s)
     s = re.sub(r"\\not\s*=", "≠", s)
-    s = re.sub(r"\\(?:d|t)?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1)/(\2)", s)
-    s = re.sub(r"\\binom\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"C(\1, \2)", s)
-    s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", s)
-    s = re.sub(r"\\pmod\s*\{([^{}]*)\}", r"(mod \1)", s)
+    for _ in range(5):
+        prev = s
+        s = re.sub(r"\\(?:d|t)?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1)/(\2)", s)
+        s = re.sub(r"\\binom\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"C(\1, \2)", s)
+        s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", s)
+        s = re.sub(r"\\pmod\s*\{([^{}]*)\}", r"(mod \1)", s)
+        s = re.sub(
+            r"\\(?:mathbf|mathrm|mathit|text|textbf|textit|mathcal|mathbb|overline|bar|hat|vec|tilde|boldsymbol|bm)\s*\{([^{}]*)\}",
+            r"\1",
+            s,
+        )
+        if s == prev:
+            break
     s = re.sub(r"\\pmod\s+([A-Za-z0-9+\-α-ωΑ-Ω]+)", r"(mod \1)", s)
-    s = re.sub(r"\\(?:mathbf|mathrm|mathit|text|textbf|textit|mathcal|mathbb|overline|bar|hat|vec|tilde)\s*\{([^{}]*)\}", r"\1", s)
     s = re.sub(r"\\([A-Za-z]+)", lambda m: _LATEX_SYMBOLS.get(m.group(1), m.group(1)), s)
     s = s.replace("$$", "").replace("$", "").replace("\\(", "").replace("\\)", "")
     if not preserve_inline_markers:
@@ -2413,8 +2432,8 @@ def _build_visual_lookup(section: NotePdfSection) -> tuple[dict[str, _VisualCard
             continue
         seen_files.add(fname)
         ts = float(vs.get("timestamp") or 0.0)
-        caption = _clean_math(str(vs.get("frame_caption") or f"课堂画面 · {vs.get('time') or ''}"))
-        bnote = _clean_math(str(vs.get("board_note") or ""))
+        caption = str(vs.get("frame_caption") or f"课堂画面 · {vs.get('time') or ''}").strip()
+        bnote = str(vs.get("board_note") or "").strip()
         is_bb = bool(vs.get("is_blackboard"))
         candidates.append((_norm_heading_key(heading), _VisualCard(caption, bnote, raw_b, is_bb), ts))
 
@@ -2842,12 +2861,22 @@ def _parse_section_to_blocks(section: NotePdfSection) -> list[_DocBlock]:
             seen_names.add(base)
             unique_imgs.append((base, raw_b))
         if unique_imgs:
-            # Pick frames from middle/across the list rather than the first 4 title frames
-            if len(unique_imgs) <= 3:
-                picks = unique_imgs
+            # Prefer substantive in-lecture frames (>= 3 min) over opening idle/title frames,
+            # and sort chronologically before evenly sampling across the lecture.
+            def _img_ts(item: tuple[str, bytes]) -> float:
+                m_ts = re.search(r"(\d{1,3})m(\d{2})s", item[0])
+                return float(int(m_ts.group(1)) * 60 + int(m_ts.group(2))) if m_ts else -1.0
+
+            dated = [(it, _img_ts(it)) for it in unique_imgs]
+            if any(ts >= 0 for _, ts in dated):
+                dated.sort(key=lambda pair: (0 if pair[1] >= 0 else 1, pair[1]))
+            in_class = [it for it, ts in dated if ts < 0 or ts >= 180.0]
+            pool_imgs = in_class if len(in_class) >= 3 else [it for it, _ in dated]
+            if len(pool_imgs) <= 3:
+                picks = pool_imgs
             else:
-                idxs = [len(unique_imgs) // 4, len(unique_imgs) // 2, (len(unique_imgs) * 3) // 4]
-                picks = [unique_imgs[k] for k in dict.fromkeys(idxs)]
+                idxs = [len(pool_imgs) // 4, len(pool_imgs) // 2, (len(pool_imgs) * 3) // 4]
+                picks = [pool_imgs[k] for k in dict.fromkeys(idxs)]
             blocks.append(_DocBlock(kind="h2", text="课堂板书与课件关键画面精选"))
             for base, raw_b in picks:
                 ts_m = re.search(r"(\d{2,3})m(\d{2})s", base)
@@ -4166,12 +4195,46 @@ def build_watermarked_notes_pdf(
                 draw_w = iw * scale
                 draw_h = ih * scale
 
-                cap_lines = _wrap_spans([_InlineSpan(vis.caption, bold=True)], font_name, 8.4, content_w - 20.0)
+                cap_lines = _wrap_spans(
+                    _parse_inline_spans(vis.caption, default_bold=True),
+                    font_name,
+                    8.4,
+                    content_w - 20.0,
+                )
                 note_lines: list[list[_InlineSpan]] = []
                 if vis.board_note:
-                    note_lines = _wrap_spans([_InlineSpan(vis.board_note)], font_name, 8.2, content_w - 20.0)
+                    raw_note = re.sub(
+                        r"\$\$([\s\S]+?)\$\$",
+                        lambda m: "$$" + re.sub(r"\s*\r?\n\s*", " ", m.group(1).strip()) + "$$",
+                        vis.board_note,
+                    )
+                    raw_note = re.sub(
+                        r"\\\[([\s\S]+?)\\\]",
+                        lambda m: "\\[" + re.sub(r"\s*\r?\n\s*", " ", m.group(1).strip()) + "\\]",
+                        raw_note,
+                    )
+                    # VLM board OCR often emits spaces inside `$ ... $` (e.g. `$ f = ... $`),
+                    # which standard strict inline-math delimiters skip; trim inner padding safely.
+                    raw_note = re.sub(
+                        r"(?<!\\)(?<!\$)\$[ \t]+([^$\n]+?)[ \t]+\$(?!\$)",
+                        lambda m: f"${m.group(1).strip()}$",
+                        raw_note,
+                    )
+                    raw_note = re.sub(
+                        r"(?<!\\)(?<!\$)\$[ \t]*([^$\n]*?[\\=^_{}][^$\n]*?)[ \t]*\$(?!\$)",
+                        lambda m: f"${m.group(1).strip()}$",
+                        raw_note,
+                    )
+                    for ln in raw_note.splitlines():
+                        ln_s = ln.strip()
+                        if not ln_s:
+                            continue
+                        ln_spans = _parse_inline_spans(ln_s)
+                        note_lines.extend(_wrap_spans(ln_spans, font_name, 8.2, content_w - 20.0))
 
-                card_h = draw_h + 14.0 + len(cap_lines) * 11.5 + len(note_lines) * 11.5
+                cap_lhs = [_spans_line_height(cl, 11.5, extra=5.5) for cl in cap_lines]
+                note_lhs = [_spans_line_height(nl, 11.5, extra=7.5) for nl in note_lines]
+                card_h = draw_h + 14.0 + sum(cap_lhs) + sum(note_lhs)
                 ensure_space(card_h + 6.0)
                 iy_top = y
 
@@ -4183,7 +4246,9 @@ def build_watermarked_notes_pdf(
                     dh: float = draw_h,
                     img_b: bytes = raw_bytes,
                     clines: list = cap_lines,
+                    clhs: list[float] = cap_lhs,
                     nlines: list = note_lines,
+                    nlhs: list[float] = note_lhs,
                 ) -> None:
                     c.saveState()
                     c.setFillColorRGB(0.988, 0.990, 0.993)
@@ -4197,13 +4262,35 @@ def build_watermarked_notes_pdf(
                         c.drawImage(img_reader, img_x, img_y, width=dw, height=dh, preserveAspectRatio=True)
                     except Exception:
                         pass
-                    ty = img_y - 11.0
-                    for cl in clines:
-                        _draw_spans_line(c, cl, left_x + 10.0, ty, font_name, 8.4, (0.22, 0.26, 0.32))
-                        ty -= 11.5
-                    for nl in nlines:
-                        _draw_spans_line(c, nl, left_x + 10.0, ty, font_name, 8.2, (0.38, 0.42, 0.46))
-                        ty -= 11.5
+                    row_top = img_y - 3.0
+                    for cl, lh_c in zip(clines, clhs):
+                        cy = row_top - (11.5 if _has_tall_span(cl) else 8.2)
+                        _draw_spans_line(
+                            c,
+                            cl,
+                            left_x + 10.0,
+                            cy,
+                            font_name,
+                            8.4,
+                            (0.22, 0.26, 0.32),
+                            bold_rgb=(0.14, 0.18, 0.24),
+                            math_rgb=(0.10, 0.26, 0.20),
+                        )
+                        row_top -= lh_c
+                    for nl, lh_n in zip(nlines, nlhs):
+                        cy = row_top - (12.2 if _has_tall_span(nl) else 8.2)
+                        _draw_spans_line(
+                            c,
+                            nl,
+                            left_x + 10.0,
+                            cy,
+                            font_name,
+                            8.2,
+                            (0.38, 0.42, 0.46),
+                            bold_rgb=(0.20, 0.24, 0.30),
+                            math_rgb=(0.10, 0.26, 0.20),
+                        )
+                        row_top -= lh_n
                     c.restoreState()
 
                 cur_ops.append(_draw_image_card)
