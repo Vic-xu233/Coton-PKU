@@ -9,12 +9,12 @@
 
 ## 下载与安装
 
-在本仓库首页打开 **Releases**，选择有 macOS 安装包的版本，先看该版本的实测系统和已知问题。建议优先在 macOS 14 或更新版本上试用，较早版本的媒体处理组件可能无法加载。在 Mac 左上角选择 **苹果菜单 → 关于本机**，根据「芯片」或「处理器」下载 **Assets** 中对应的文件。
+前往 [**Releases 下载页**](https://github.com/Vic-xu233/Coton-PKU/releases)（或直达 [**最新版本**](https://github.com/Vic-xu233/Coton-PKU/releases/latest)）
+在本仓库首页打开 **Releases**，选择有 macOS 安装包的版本，先看该版本的实测系统和已知问题。建议优先在 macOS 14 或更新版本上试用，较早版本的媒体处理组件可能无法加载。
 
 | 关于本机显示 | 选择的安装包 |
 | --- | --- |
 | Apple M 系列芯片 | `Coton-版本号-Apple-Silicon.dmg` |
-| Intel 处理器 | `Coton-版本号-Intel.dmg`，仅在该版本提供时可用 |
 
 如果只看到 `Source code`，该版本还没有可直接安装的桌面包。安装 DMG 版无需单独安装 Python、Node.js 或开发工具。
 
