@@ -183,7 +183,11 @@ Path(sys.argv[2]).write_text("\n".join(out) + "\n", "utf-8")
 print(numpy_ver)
 ' "$REQUIREMENTS" "$REQUIREMENTS_FILTERED" "$PY_ARCH")"
 
-  uv pip install "${INSTALL_ARGS[@]}" --require-hashes -r "$REQUIREMENTS_FILTERED"
+  # The exported requirements file already contains the full transitive closure
+  # with hashes; --no-deps avoids uv trying to re-resolve stripped packages
+  # (such as opencv-python -> numpy) before the macOS-13-compatible wheels are
+  # installed immediately below.
+  uv pip install "${INSTALL_ARGS[@]}" --require-hashes --no-deps -r "$REQUIREMENTS_FILTERED"
   rm -f "$REQUIREMENTS_FILTERED"
 
   MACOS_MIN_VER="${COTON_MACOS_MIN_VERSION:-13.0}"
@@ -191,7 +195,7 @@ print(numpy_ver)
   MACOS_WHEEL_DIR="$RUNTIME/.macos-compat-wheels"
   rm -rf "$MACOS_WHEEL_DIR"
   mkdir -p "$MACOS_WHEEL_DIR"
-  COMPAT_SPECS=("av>=11")
+  COMPAT_SPECS=("av>=12")
   if [[ "$PY_ARCH" == "x86_64" ]]; then
     COMPAT_SPECS+=("opencv-python>=4.10")
   fi
@@ -222,7 +226,8 @@ if [[ "$PLATFORM_LABEL" == "macOS" ]]; then
     rm -f "$REQUIREMENTS"
   fi
   "$RUNTIME/bin/python" -B -I -m pip --version
-  "$RUNTIME/bin/python" -B -I -c 'import ssl, sqlite3, av, cv2, numpy, pypdfium2, fastapi, pku_sync.mac_whisper; print("BUNDLED_AV=", av.__version__, "NUMPY=", numpy.__version__)'
+  "$RUNTIME/bin/python" -B -I -m pip check
+  "$RUNTIME/bin/python" -B -I -c 'import ssl, sqlite3, av, cv2, numpy, pypdfium2, fastapi, pku_sync.mac_whisper; arr = numpy.zeros((16, 16, 3), dtype=numpy.uint8); arr[:, :, 1] = 128; frame = av.VideoFrame.from_ndarray(arr, format="bgr24"); gray = cv2.cvtColor(frame.to_ndarray(format="bgr24"), cv2.COLOR_BGR2GRAY); assert gray.shape == (16, 16) and int(gray[0, 0]) > 0; print("BUNDLED_AV=", av.__version__, "CV2=", cv2.__version__, "NUMPY=", numpy.__version__)'
 fi
 "$RUNTIME/bin/python" -B -I -m pku_sync --help >/dev/null
 echo ok > "$RUNTIME/.bundle-ok"

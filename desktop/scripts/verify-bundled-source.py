@@ -33,6 +33,13 @@ if sys.platform == "darwin":
         subprocess.run([sys.executable, "-I", "-B", "-c", probe], env=env, check=True)
 
     assert Path(pip.__file__).resolve().is_relative_to(runtime)
+    subprocess.run([sys.executable, "-I", "-B", "-m", "pip", "check"], check=True)
+    # Verify live PyAV <-> NumPy <-> OpenCV ABI and data exchange compatibility
+    _sample_bgr = numpy.zeros((32, 32, 3), dtype=numpy.uint8)
+    _sample_bgr[:, :, 1] = 180
+    _sample_frame = av.VideoFrame.from_ndarray(_sample_bgr, format="bgr24")
+    _sample_gray = cv2.cvtColor(_sample_frame.to_ndarray(format="bgr24"), cv2.COLOR_BGR2GRAY)
+    assert _sample_gray.shape == (32, 32) and int(_sample_gray[0, 0]) > 0
     assert not (runtime / ".bundle-requirements.txt").exists()
     if os.environ.get("COTON_PRUNE_RUNTIME", "1") == "1":
         assert not (runtime / "lib/python3.11/test").exists()
