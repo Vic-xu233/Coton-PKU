@@ -7,10 +7,21 @@
 > [!IMPORTANT]
 > **登录或填写 API Key 前请先了解保存方式。** 为了下次打开时免于重填，Coton 会把登录凭据和你保存的密钥以**明文**写入本机 `.env` 文件。应用会尝试限制文件权限，未使用 macOS 钥匙串。建议在个人 Mac 上使用「北京大学」App 扫码，扫码也会保存可用于登录的 Cookie。请勿分享配置目录。[查看保存位置、风险和清除方法](#隐私与凭据)
 
+## 导出讲义效果预览
+
+以下均为 Coton 根据课堂回放自动生成的精编考点讲义 PDF 实拍样例（支持考点速览、对比表格、自动流程图解与数学公式排版）：
+
+<p align="center">
+  <img src="docs/images/showcase-01-overview.png" alt="精编考点讲义首屏：核心考点速览、对比表格与直觉卡片" width="88%" />
+</p>
+
+| 自动提炼知识流程与分支决策图 | 理工科公式渲染、结构图解与易错提醒 |
+| :---: | :---: |
+| ![知识流程与结构图解](docs/images/showcase-02-flowchart.png) | ![公式渲染与易错卡片](docs/images/showcase-03-formula.png) |
+
 ## 下载与安装
 
-前往 [**Releases 下载页**](https://github.com/Vic-xu233/Coton-PKU/releases)（或直达 [**最新版本**](https://github.com/Vic-xu233/Coton-PKU/releases/latest)）
-在本仓库首页打开 **Releases**，选择有 macOS 安装包的版本，先看该版本的实测系统和已知问题。建议优先在 macOS 14 或更新版本上试用，较早版本的媒体处理组件可能无法加载。
+前往 [**Releases 下载页**](https://github.com/Vic-xu233/Coton-PKU/releases)（或直达 [**最新版本**](https://github.com/Vic-xu233/Coton-PKU/releases/latest)），选择有 macOS 安装包的版本，先看该版本的实测系统和已知问题。支持 **macOS 13 (Ventura) 及更新版本**。在 Mac 左上角选择 **苹果菜单 → 关于本机**，根据「芯片」或「处理器」下载 **Assets** 中对应的文件。
 
 | 关于本机显示 | 选择的安装包 |
 | --- | --- |

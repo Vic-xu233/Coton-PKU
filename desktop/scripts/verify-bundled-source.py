@@ -39,6 +39,82 @@ if sys.platform == "darwin":
         assert not (runtime / "include").exists()
     assert not (runtime / "lib/python3.11/site-packages/faster_whisper").exists()
 
+    # Verify every Mach-O binary in runtime (and enclosing .app bundle if present)
+    # targets <= COTON_MACOS_MIN_VERSION (default 13.0) and avoids macOS 14+ symbols.
+    import re as _re
+
+    def _parse_ver(raw: str) -> tuple[int, ...]:
+        return tuple(int(p) for p in raw.strip().split(".") if p.isdigit())
+
+    max_allowed_str = os.environ.get("COTON_MACOS_MIN_VERSION", "13.0").strip() or "13.0"
+    max_allowed = _parse_ver(max_allowed_str)
+    scan_root = runtime
+    for parent in runtime.parents:
+        if parent.name.endswith(".app"):
+            scan_root = parent
+            break
+
+    offenders: list[str] = []
+    max_seen = (0, 0)
+    checked_macho = 0
+    for candidate in scan_root.rglob("*"):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        is_candidate = (
+            candidate.suffix in {".so", ".dylib"}
+            or candidate.parent.name in {"MacOS", "bin"}
+        )
+        if not is_candidate:
+            continue
+        try:
+            magic = candidate.read_bytes()[:4]
+        except OSError:
+            continue
+        if magic not in {
+            b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64
+            b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64
+            b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+            b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+        }:
+            continue
+        checked_macho += 1
+        out = subprocess.run(
+            ["/usr/bin/otool", "-l", str(candidate)],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        for m in _re.finditer(r"\bminos\s+(\d+\.\d+(?:\.\d+)?)", out):
+            v = _parse_ver(m.group(1))
+            if v > max_seen:
+                max_seen = v
+            if v > max_allowed:
+                offenders.append(f"{candidate.relative_to(scan_root)} (minos {m.group(1)} > {max_allowed_str})")
+        # Ensure PyAV binaries never hard-link macOS-14-only Continuity Camera symbol
+        if "site-packages/av/" in candidate.as_posix():
+            nm_out = subprocess.run(
+                ["/usr/bin/nm", "-u", str(candidate)],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout
+            if "_AVCaptureDeviceTypeContinuityCamera" in nm_out:
+                offenders.append(
+                    f"{candidate.relative_to(scan_root)} references _AVCaptureDeviceTypeContinuityCamera (macOS 14+ only)"
+                )
+    assert not offenders, "macOS compatibility check FAILED:\n" + "\n".join(offenders[:20])
+    print(
+        json.dumps(
+            {
+                "macos_min_target": max_allowed_str,
+                "max_macho_minos": ".".join(str(x) for x in max_seen),
+                "checked_macho_binaries": checked_macho,
+                "bundled_av": av.__version__,
+                "bundled_numpy": numpy.__version__,
+            }
+        )
+    )
+
 count = 0
 for file in (root/'pku_sync').rglob('*'):
     if file.is_file() and '__pycache__' not in file.parts and file.suffix != '.pyc':

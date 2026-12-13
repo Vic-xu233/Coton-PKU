@@ -55,7 +55,7 @@
     },
     "createUpdaterArtifacts": true,
     "macOS": {
-      "minimumSystemVersion": "12.0",
+      "minimumSystemVersion": "13.0",
       "signingIdentity": "-",
       "dmg": {
         "windowSize": {

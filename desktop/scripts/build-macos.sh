@@ -6,6 +6,7 @@ DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SRC_TAURI="$DESKTOP_DIR/src-tauri"
 TARGET_ROOT="${PKU_MACOS_TARGET_DIR:-/private/tmp/pku-all-in-notion-target}"
 export CARGO_TARGET_DIR="$TARGET_ROOT"
+export MACOSX_DEPLOYMENT_TARGET="${COTON_MACOS_MIN_VERSION:-13.0}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "build-macos.sh must run on macOS" >&2

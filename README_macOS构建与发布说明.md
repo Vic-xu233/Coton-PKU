@@ -5,7 +5,7 @@
 ## 发布前检查
 
 - **确认发布范围。** 默认构建 Apple Silicon。Intel 需另行勾选构建，并单独验证。首发可只提供通过实机测试的 Apple Silicon 版，发布说明只列出已测试的系统和架构。
-- **核对最低系统版本。** [Tauri 配置](desktop/src-tauri/tauri.conf.json) 的最低版本是 12.0，但 [依赖锁文件](uv.lock) 中 Python 3.11 的 PyAV arm64 和 OpenCV x86_64 安装包都带有 `macosx_14_0` 标记。请先在目标 Mac 上验证安装、媒体解码与导出，再声明支持范围。不能仅凭桌面外壳的最低版本承诺支持 macOS 12。
+- **核对最低系统版本。** [Tauri 配置](desktop/src-tauri/tauri.conf.json) 与构建脚本默认统一以 **macOS 13.0 (Ventura)** 为最低目标（`COTON_MACOS_MIN_VERSION=13.0` / `MACOSX_DEPLOYMENT_TARGET=13.0`）：[stage-sidecar.sh](desktop/scripts/stage-sidecar.sh) 会按 `macosx_13_0_*` 平台标签拉取兼容的 `av`、`numpy`（Intel 构建还会一并拉取兼容的 `opencv-python`）二进制轮子，避免引入仅限 macOS 14+ 的符号（如 `_AVCaptureDeviceTypeContinuityCamera`）；[verify-bundled-source.py](desktop/scripts/verify-bundled-source.py) 会在打包后通过 `otool -l` 和 `nm -u` 自动校验所有内置 Mach-O 二进制的 `minos <= 13.0`。请先在目标 Mac 上实测安装、媒体解码与导出，再声明支持范围。
 - **核对版本。** 对照 `desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml`、`pyproject.toml` 和 `pku_sync/__init__.py`，核实安装包、界面、Git 标签和发布页的版本。工作流从 `desktop/package.json` 读取 DMG 文件名中的版本号。
 - **检查隐私。** 在不含个人配置的干净源码目录中运行 `python scripts/audit_macos_release.py`。需要可导入项目依赖的 Python 和 Node.js。该脚本会检查部分敏感文件名、特定密钥格式、换行符和代码构建条件，不能覆盖所有泄露方式。提交前仍要检查暂存文件、提交历史和最终分发包，排除真实 `.env`、Cookie、令牌、日志、个人课件和测试账号。只保留没有真实凭据的 `.env.example`。
 - **审查签名。** 默认流程使用临时签名。构建时的 `codesign --verify` 用于检查签名完整性，不代表已有 Developer ID 签名或 Apple 公证。发布说明应标明该包实际的签名与公证状态，并附 [Apple 安全提示说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
