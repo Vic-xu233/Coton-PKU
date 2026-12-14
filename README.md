@@ -3,7 +3,7 @@
 **把北大教学网的课堂回放整理成带板书截图的复习讲义。** 在本机同步课程、课件、作业和通知，选一讲生成文字笔记与精细讲义，核对后导出 PDF。只想查课程和下载课件，也可以先不配置 AI。
 
 本仓库提供 **macOS 桌面版** 与 **Windows 便携绿色版 / 源码版**。Coton 是基于 [PKU-All-in-One](https://github.com/Suiseiseki-2016/PKU-All-in-One) 独立维护的社区项目，与北京大学及上游项目均无官方隶属关系。
-前往 [**Releases 下载页**](https://github.com/Vic-xu233/Coton-PKU/releases)（或直达 [**最新版本**](https://github.com/Vic-xu233/Coton-PKU/releases/latest)），先看该版本的实测系统和已知问题，再按本机系统下载 **Assets** 中对应的文件。如果只看到 `Source code`，该版本还没有可直接安装的打包产物。
+前往 [**Releases 下载页**](https://github.com/Vic-xu233/Coton-PKU/releases)（或直达 [**最新版本**](https://github.com/Vic-xu233/Coton-PKU/releases/latest)）.
 
 ## 导出讲义效果预览
 
@@ -48,6 +48,8 @@
 **系统安全拦截说明**：
 - **macOS**：当前默认构建使用临时签名，未做 Apple 公证。若系统提示「无法验证开发者」，先核实来源和校验值，确认信任这个版本后再参考 [Apple 的打开说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。如果校验值不符、系统提示应用已损坏或包含恶意软件，请停止安装并反馈。请保留系统安全保护。
 - **Windows**：未签名的开源 `.vbs` 启动脚本首次双击时，Windows SmartScreen 可能会弹出一次提示。确认来源与校验值无误后，点「更多信息 → 仍要运行」即可。如果校验值不符，请停止运行并反馈。
+
+打开后，程序以浏览器网页形式显示，建议扫码登录教学网，在deepseek和阿里百炼大模型控制台注册API-KEY，需充值，建议5-10元，输入配置AI后，即可开始转写。预计生成费用约0.7元RMB/节2小时课。
 
 <details>
 <summary>如何校验下载文件？</summary>
