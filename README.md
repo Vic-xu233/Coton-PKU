@@ -13,11 +13,10 @@
   <img src="docs/images/showcase-01-overview.png" alt="精编考点讲义首屏：核心考点速览、对比表格与直觉卡片" width="88%" />
 </p>
 
-自动提炼知识流程与分支决策图 
- ![知识流程与结构图解](docs/images/showcase-02-flowchart.png)
- 
-理工科公式渲染、结构图解与易错提醒 
- <img width="1149" height="1134" alt="08afb980-5b38-4d80-a35b-7529f0fa7459" src="https://github.com/user-attachments/assets/faf8f4a0-1dac-462a-a8da-955176058180" />
+<p align="center">
+  <img src="docs/images/showcase-02-flowchart.png" alt="知识流程与结构图解" width="48%" />
+  <img src="https://github.com/user-attachments/assets/faf8f4a0-1dac-462a-a8da-955176058180" alt="公式与易错提醒" width="48%" />
+</p>
 
 ## 下载与安装
 
