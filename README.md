@@ -10,14 +10,12 @@
 以下均为 Coton 根据课堂回放自动生成的精编考点讲义 PDF 实拍样例（支持考点速览、对比表格、自动流程图解与数学公式排版）：
 
 <p align="center">
-  <img src="docs/images/showcase-01-overview.png" alt="精编考点讲义首屏：核心考点速览、对比表格与直觉卡片" width="80%" />
+  <img src="docs/images/showcase-01-overview.png" alt="考点速览与对比表格" width="31%" align="top" />
+  &nbsp;
+  <img src="docs/images/showcase-02-flowchart.png" alt="知识流程与结构图解" width="31%" align="top" />
+  &nbsp;
+  <img src="https://github.com/user-attachments/assets/faf8f4a0-1dac-462a-a8da-955176058180" alt="公式渲染、结构图解与易错提醒" width="31%" align="top" />
 </p>
-<p align="center">
-  <img src="docs/images/showcase-02-flowchart.png" alt="知识流程与结构图解" height="320" align="top" />
-  &nbsp;&nbsp;
-  <img src="https://github.com/user-attachments/assets/faf8f4a0-1dac-462a-a8da-955176058180" alt="公式与易错提醒" height="320" align="top" />
-</p>
-
 ## 下载与安装
 
 前往 [**Releases 下载页**](https://github.com/Vic-xu233/Coton-PKU/releases)（或直达 [**最新版本**](https://github.com/Vic-xu233/Coton-PKU/releases/latest)），先看该版本的实测系统和已知问题，再按本机系统下载 **Assets** 中对应的文件。如果只看到 `Source code`，该版本还没有可直接安装的打包产物。
