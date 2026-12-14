@@ -14,7 +14,7 @@
   &nbsp;
   <img src="docs/images/showcase-02-flowchart.png" alt="知识流程与结构图解" width="31%" align="top" />
   &nbsp;
-  <img src="https://github.com/user-attachments/assets/faf8f4a0-1dac-462a-a8da-955176058180" alt="公式渲染、结构图解与易错提醒" width="31%" align="top" />
+  <img src="docs/images/3.png" alt="公式渲染、结构图解与易错提醒" width="31%" align="top" />
 </p>
 ## 下载与安装
 
