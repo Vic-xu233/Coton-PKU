@@ -20,6 +20,7 @@
   &nbsp;&nbsp;
   <img src="docs/images/3.png" alt="公式渲染、结构图解与易错提醒" width="46%" align="top" />
 </p>
+
 ## 下载与安装
 
 前往 [**Releases 下载页**](https://github.com/Vic-xu233/Coton-PKU/releases)（或直达 [**最新版本**](https://github.com/Vic-xu233/Coton-PKU/releases/latest)），先看该版本的实测系统和已知问题，再按本机系统下载 **Assets** 中对应的文件。如果只看到 `Source code`，该版本还没有可直接安装的打包产物。
@@ -64,6 +65,7 @@
 
 
 </details>
+
 > [!IMPORTANT]
 > **登录或填写 API Key 前请先了解保存方式。** 为了下次打开时免于重填，Coton 会把登录凭据和你保存的密钥以**明文**写入本机 `.env` 文件。应用会尝试限制文件权限，未使用 macOS 钥匙串或 Windows 凭据管理器。建议在个人电脑上使用「北京大学」App 扫码，扫码也会保存可用于登录的 Cookie。请勿分享配置目录或解压目录。[查看保存位置、风险和清除方法](#隐私与凭据)
 
