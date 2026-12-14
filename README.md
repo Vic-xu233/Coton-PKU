@@ -10,11 +10,15 @@
 以下均为 Coton 根据课堂回放自动生成的精编考点讲义 PDF 实拍样例（支持考点速览、对比表格、自动流程图解与数学公式排版）：
 
 <p align="center">
-  <img src="docs/images/showcase-01-overview.png" alt="考点速览与对比表格" width="31%" align="top" />
-  &nbsp;
-  <img src="docs/images/showcase-02-flowchart.png" alt="知识流程与结构图解" width="31%" align="top" />
-  &nbsp;
-  <img src="docs/images/3.png" alt="公式渲染、结构图解与易错提醒" width="31%" align="top" />
+  <img src="docs/images/showcase-01-overview.png" alt="考点速览与对比表格" width="46%" align="top" />
+  &nbsp;&nbsp;
+  <img src="docs/images/4.png" alt="考点" width="46%" align="top" />
+</p>
+
+<p align="center">
+  <img src="docs/images/showcase-02-flowchart.png" alt="知识流程与结构图解" width="46%" align="top" />
+  &nbsp;&nbsp;
+  <img src="docs/images/3.png" alt="公式渲染、结构图解与易错提醒" width="46%" align="top" />
 </p>
 ## 下载与安装
 
