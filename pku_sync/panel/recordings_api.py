@@ -28,6 +28,7 @@ from fastapi import Body, FastAPI, HTTPException, File, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..auth import CampusLoginRejected
 from ..envfile import write_env_values
 from ..notion_login import env_file_path
 from ..notion import NotionError
@@ -95,6 +96,35 @@ def _format_incomplete_transcription_error(failure: str, suffix: str) -> str:
     if clean_suffix and clean_suffix in clean_failure:
         return f"转写没有完成：{clean_failure}。"
     return f"转写没有完成：{clean_failure}。{suffix}"
+
+
+_URL_REDACT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _format_stream_open_error(detail: str) -> str:
+    """Format a recording stream/download opening error without leaking signed URLs."""
+    clean = _URL_REDACT_RE.sub("", str(detail or "")).strip()
+    clean = " ".join(clean.split())[:220].rstrip("。")
+    if not clean or clean == "录像流打开失败":
+        return "录像读取没有完成，请检查网络连接后重试。"
+    low = clean.lower()
+    if any(
+        token in low
+        for token in ("no media url", "no playback url", "player did not expose", "no player on page")
+    ):
+        return "录像读取没有完成：该讲录像暂未开放或尚未生成可播放地址，请稍后重试。"
+    if low.startswith(("http 401", "http 403")):
+        return "录像读取没有完成：录像访问权限校验失败（登录可能已过期），请前往「教学网连接」重新登录后重试。"
+    if low.startswith("http 404"):
+        return "录像读取没有完成：该讲录像地址已失效或暂不可用（HTTP 404），请点击「更新这门课」刷新目录后重试。"
+    if low.startswith("http 5"):
+        return f"录像读取没有完成：教学网录播服务器暂时异常（{clean}），请稍后重试。"
+    if _HAS_CJK_RE.search(clean):
+        if clean.startswith("录像读取没有完成"):
+            return f"{clean}。"
+        return f"录像读取没有完成：{clean}。"
+    return "录像读取没有完成，请检查网络连接或代理设置后重试。"
 
 
 @contextmanager
@@ -629,6 +659,7 @@ class Work:
     failure_id: str = ""
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     scope: str = "foreground"
+    auto_refine: bool = False
 
     def as_dict(self) -> dict:
         return vars(self).copy()
@@ -649,7 +680,8 @@ def _unexpected_process_failure(stage: str) -> str:
     return f"任务在“{stage}”阶段中断；已生成的本地文件会保留，请稍后重试。"
 
 def _process_stage_and_percent(unit: str, done: int, total: int,
-                               current_stage: str = "转写并生成笔记") -> tuple[str, int]:
+                               current_stage: str = "转写并生成笔记", *,
+                               with_refine: bool = False) -> tuple[str, int]:
     """Map one lecture-processing sub-stage tick to a display stage plus an
     overall 0..100 lecture percent, so the whole job reads as a single run
     from 提取音轨 to 整合课堂笔记 instead of progress restarting per sub-stage."""
@@ -658,20 +690,32 @@ def _process_stage_and_percent(unit: str, done: int, total: int,
     def band(low: int, high: int) -> int:
         return int(round(low + (high - low) * ratio))
 
-    if unit == "audio_extract" or (
-        unit in ("bytes", "segments")
-        and current_stage in ("提取音轨", "正在流式读取录像并提取音轨与画面")
-    ):
+    # Prefetch and demux can finish ahead of the audio decoder. Neither
+    # transport completion nor a catalog refresh completes a lecture.
+    stage = current_stage or "转写并生成笔记"
+    if unit in ("courses", "items"):
+        return stage, band(0, 2)
+    if unit in ("bytes", "segments", "remux"):
+        return stage, band(2, 5)
+    if unit == "audio_extract":
         return "提取音轨", band(5, 20)
     if unit == "audio_parts":
         return "上传音频并转写", band(20, 65)
     if unit == "划分知识点":
         return "划分课堂知识点", band(65, 72)
     if unit in ("整理知识点", "知识点分段", "段", "章节", "笔记段"):
-        return "生成课堂笔记", band(72, 95)
+        return "生成课堂笔记", band(72, 82 if with_refine else 95)
     if unit == "整合笔记":
-        return "整合课堂笔记", band(95, 99)
-    return current_stage or "转写并生成笔记", (int(round(ratio * 100)) if total > 0 else 0)
+        return "整合课堂笔记", band(82, 85) if with_refine else band(95, 99)
+    if unit == "refine_note":
+        return stage, band(85, 99)
+    if unit == "refine_only":
+        return stage, band(0, 99)
+    if unit == "lecture_percent":
+        return stage, min(99, band(0, 100))
+    # Unknown counters describe a subtask, never the whole lecture.
+    return stage, 0
+
 
 def recording_id(job: RecordingJob) -> str:
     from ..catalog_snapshots import recording_source_id
@@ -2336,7 +2380,7 @@ class RecordingWorkManager:
             for row in batch["items"]
         )
         batch.update(progress_done=done, progress_remaining=batch["progress_total"] - done,
-                     progress_percent=min(100, int(round(weighted / total))))
+                     progress_percent=min(99 if batch["state"] == "running" else 100, round(weighted / total)))
 
     def _run_batch_course(self, rows, body):
         for idx, row in enumerate(rows):
@@ -2935,6 +2979,9 @@ class RecordingWorkManager:
                 self._save_background()
                 try:
                     result = self._run_background_course(row["course_id"])
+                except CampusLoginRejected:
+                    row.update(state="interrupted", retryable=True)
+                    raise
                 except ValueError as exc:
                     if self._background_cancel.is_set() or self._account_binding() != self._background_binding:
                         row.update(state="interrupted", retryable=True)
@@ -3012,7 +3059,11 @@ class RecordingWorkManager:
             logger.exception("background course refresh stopped")
             with self._lock:
                 self._background["state"] = "cancelled" if self._background_cancel.is_set() else "failed"
-                self._background["error"] = str(exc) if isinstance(exc, ValueError) else "后台更新中断，已有课程保留，请检查连接后恢复。"
+                self._background["error"] = (
+                    str(exc)
+                    if isinstance(exc, (ValueError, CampusLoginRejected))
+                    else "后台更新中断，已有课程保留，请检查连接后恢复。"
+                )
             if isinstance(auto_ctx, dict) and auto_ctx.get("enabled"):
                 try:
                     from .course_tracker import record_auto_track_result
@@ -3067,7 +3118,7 @@ class RecordingWorkManager:
                 self._work.progress_done = 0
                 self._work.progress_total = 0
                 self._work.progress_remaining = 0
-                if self._work.kind == "process":
+                if self._work.kind in ("process", "refine"):
                     floor = 65 if value == "从已有转写生成笔记" else int(getattr(self._work, "progress_percent", 0) or 0)
                     self._work.progress_percent = max(int(getattr(self._work, "progress_percent", 0) or 0), floor)
                 else:
@@ -3124,17 +3175,26 @@ class RecordingWorkManager:
                   label: str = "") -> None:
         with self._lock:
             if self._work and self._work.state == "running":
+                # Network prefetch and audio decoding report on the same stream.
+                # Keep sample counts visible until the stage changes.
+                if (self._work.kind in ("process", "refine")
+                        and self._work.progress_unit in ("audio_extract", "audio_parts")
+                        and unit in ("bytes", "segments")):
+                    return
                 self._work.progress_done = max(0, int(done))
                 self._work.progress_total = max(0, int(total))
                 self._work.progress_remaining = max(0, self._work.progress_total - self._work.progress_done)
                 self._work.progress_unit = unit
-                if self._work.kind == "process":
+                if self._work.kind in ("process", "refine"):
                     # Lecture organization folds every sub-stage into one
                     # overall bar; progress_done/total stay the raw sub-stage
                     # counts for the detail line.
-                    new_stage, overall_pct = _process_stage_and_percent(unit, done, total, self._work.stage)
+                    new_stage, overall_pct = _process_stage_and_percent(
+                        unit, done, total, self._work.stage,
+                        with_refine=self._work.auto_refine or self._work.kind == "refine",
+                    )
                     self._work.stage = new_stage
-                    self._work.progress_percent = max(int(getattr(self._work, "progress_percent", 0) or 0), overall_pct)
+                    self._work.progress_percent = max(self._work.progress_percent, overall_pct)
                 else:
                     self._work.progress_percent = (min(100, int(self._work.progress_done / self._work.progress_total * 100))
                                                    if self._work.progress_total else 0)
@@ -3221,7 +3281,7 @@ class RecordingWorkManager:
                 message = "本机磁盘空间不足，任务未完成；已有记录会保留。请清理数据所在磁盘、释放空间后重试。"
             elif isinstance(exc, PermissionError):
                 message = "本机数据文件无法写入；已有记录已保留。请检查文件是否被占用以及数据目录的写入权限后重试。"
-            elif isinstance(exc, (ValueError, AIProviderError, DrainingError)):
+            elif isinstance(exc, (ValueError, AIProviderError, DrainingError, CampusLoginRejected)):
                 message = str(exc)
             elif self._work and self._work.kind == "sync":
                 message = ("教学网目录已读取，但同步到 Notion 失败；已建立的页面会保留，请稍后重试。"
@@ -3268,6 +3328,7 @@ class RecordingWorkManager:
                 if self._work.progress_total:
                     self._work.progress_done = self._work.progress_total
                     self._work.progress_remaining = 0
+                if self._work.progress_total or self._work.kind in ("process", "refine"):
                     self._work.progress_percent = 100
 
     def _with_summary_note(self, stage: str) -> str:
@@ -3519,6 +3580,15 @@ class RecordingWorkManager:
         return self._process(job, lecture_id, direct_oss=direct_oss, regenerate=regenerate,
             **({"notes_strategy":notes_strategy} if notes_strategy is not None else {}))
 
+    def _refine_progress(self, *, only: bool) -> Callable[[int, str], None]:
+        unit = "refine_only" if only else "refine_note"
+
+        def report(percent: int, stage: str) -> None:
+            self._stage(stage)
+            self._progress(percent, 100, unit, 0)
+
+        return report
+
     def start_campus_process(self, key: str, course_id: str, direct_oss: bool = False,
                              regenerate: bool = False, reuse_existing: bool = False,
                              notes_strategy: str | None = None,
@@ -3565,6 +3635,8 @@ class RecordingWorkManager:
                 raise ValueError("；".join(issues)
                                  + " 请先在「我的课程」保存教学网账号，应用会自动重新读取目录。")
         def run() -> str:
+            with self._lock:
+                self._work.auto_refine = auto_refine
             if not reuse_existing or local_mode:
                 self._refresh_stale_catalog(job)
             lecture_id = ""
@@ -3586,6 +3658,7 @@ class RecordingWorkManager:
                     recording_id=key,
                     title=job.recording.title or key,
                     raw_markdown=existing_raw,
+                    progress=self._refine_progress(only=True),
                     platform_service=getattr(self, "platform_service", None),
                     force=False,
                     settings=self.settings,
@@ -3613,6 +3686,7 @@ class RecordingWorkManager:
                             recording_id=key,
                             title=job.recording.title or key,
                             raw_markdown=raw_md,
+                            progress=self._refine_progress(only=False),
                             platform_service=getattr(self, "platform_service", None),
                             force=False,
                             settings=self.settings,
@@ -3662,7 +3736,8 @@ class RecordingWorkManager:
                 if self._work:
                     self._work.local_mode = local_mode
             raw_md = notes_path.read_text("utf-8", errors="replace") if notes_path.is_file() else ""
-            if not raw_md.strip():
+            refine_only = bool(raw_md.strip())
+            if not refine_only:
                 self._stage("正在转写并生成课堂笔记（完成后自动进入精细整理）…")
                 self._refresh_stale_catalog(job)
                 self._process(
@@ -3681,6 +3756,7 @@ class RecordingWorkManager:
                 recording_id=key,
                 title=job.recording.title or key,
                 raw_markdown=raw_md,
+                progress=self._refine_progress(only=refine_only),
                 platform_service=platform_svc,
                 force=False,
                 settings=self.settings,
@@ -3800,11 +3876,11 @@ class RecordingWorkManager:
         )
         if total <= 0:
             self._stage("正在生成结构化课堂笔记")
-            self._progress(82, 100, "", 0)
+            self._progress(82, 100, "lecture_percent", 0)
             return
         for label, pct, weight in phases:
             self._stage(label)
-            self._progress(pct, 100, "", 0)
+            self._progress(pct, 100, "lecture_percent", 0)
             end_at = time.monotonic() + total * weight
             while True:
                 rem = end_at - time.monotonic()
@@ -3955,8 +4031,12 @@ class RecordingWorkManager:
                             )
                         finally:
                             client.close()
-                        if any(error.startswith("stream: ") for error in result.errors):
-                            raise ValueError("录像读取没有完成，请检查网络连接后重试。")
+                        stream_failure = next(
+                            (error.removeprefix("stream: ").strip() for error in result.errors if error.startswith("stream: ")),
+                            None,
+                        )
+                        if stream_failure is not None:
+                            raise ValueError(_format_stream_open_error(stream_failure))
                         if not result.notes:
                             logger.warning("recording processing incomplete: %s", [error.split(":", 1)[0] for error in result.errors])
                             if not result.transcribed:
@@ -3984,6 +4064,8 @@ class RecordingWorkManager:
                             finally:
                                 client.close()
                             if downloaded.path is None:
+                                if downloaded.error:
+                                    raise ValueError(_format_stream_open_error(downloaded.error))
                                 raise ValueError("录像下载没有完成，请稍后重试。")
                         if job.video.exists():
                             source_paths, source_failures = prepare_lesson_sources(
@@ -5626,6 +5708,8 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
                 temporary.write_text(json.dumps({"duration_seconds": duration}), "utf-8")
                 temporary.replace(path)
             return {"duration_seconds": duration}
+        except CampusLoginRejected as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
         except Exception as exc:
             logger.exception("recording duration lookup failed")
             raise HTTPException(status_code=502, detail="暂时无法读取教学网录像时长，请稍后重试。") from exc

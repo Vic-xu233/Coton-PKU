@@ -80,6 +80,9 @@
     },
     batchOrganize: null,
     update: null,
+    desktopUpdate: null,
+    desktopUpdateChecking: false,
+    desktopUpdateDismissedVersion: "",
     connection: {
       state: "disconnected",
       connected: false,
@@ -278,10 +281,77 @@
     }
   }
 
-  function loadUpdate() {
-    return requestJson("/api/update").then(function (result) {
-      state.update = result.ok && result.body ? result.body : null;
+  var desktopUpdatePollTimer = null;
+
+  function readDismissedUpdateVersion() {
+    try {
+      return window.localStorage ? (window.localStorage.getItem("coton.dismissedUpdateVersion") || "") : "";
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function writeDismissedUpdateVersion(version) {
+    state.desktopUpdateDismissedVersion = version || "";
+    try {
+      if (window.localStorage) {
+        if (version) window.localStorage.setItem("coton.dismissedUpdateVersion", version);
+        else window.localStorage.removeItem("coton.dismissedUpdateVersion");
+      }
+    } catch (_e) {
+      // ignore storage errors
+    }
+  }
+
+  function scheduleDesktopUpdatePoll() {
+    if (desktopUpdatePollTimer) {
+      clearTimeout(desktopUpdatePollTimer);
+      desktopUpdatePollTimer = null;
+    }
+    var du = state.desktopUpdate;
+    var dl = du && du.download;
+    if (!dl || (dl.state !== "downloading" && dl.state !== "verifying")) return;
+    desktopUpdatePollTimer = setTimeout(function () {
+      desktopUpdatePollTimer = null;
+      requestJson("/api/update/desktop").then(function (result) {
+        if (result.ok && result.body) {
+          state.desktopUpdate = result.body;
+          render();
+          scheduleDesktopUpdatePoll();
+        }
+      }).catch(function () {});
+    }, 650);
+  }
+
+  function loadDesktopUpdate(force) {
+    state.desktopUpdateDismissedVersion = readDismissedUpdateVersion();
+    var path = force ? "/api/update/desktop?refresh=1" : "/api/update/desktop";
+    if (force) {
+      state.desktopUpdateChecking = true;
+      render();
+    }
+    return requestJson(path).then(function (result) {
+      state.desktopUpdateChecking = false;
+      if (result.ok && result.body) {
+        state.desktopUpdate = result.body;
+        scheduleDesktopUpdatePoll();
+      }
+      return state.desktopUpdate;
+    }).catch(function () {
+      state.desktopUpdateChecking = false;
+      return null;
     });
+  }
+
+  function loadUpdate() {
+    return Promise.all([
+      requestJson("/api/update").then(function (result) {
+        state.update = result.ok && result.body ? result.body : null;
+      }).catch(function () {
+        state.update = null;
+      }),
+      loadDesktopUpdate(false)
+    ]);
   }
 
   function loadConnection() {
@@ -4896,38 +4966,215 @@
     return course.read_only_message || '这门课是上次缓存的本地目录；点击上方「更新课程目录」重新连接教学网。';
   }
 
+  function desktopUpdateBanner() {
+    var du = state.desktopUpdate;
+    if (!du || !du.available || !du.latest_version) return "";
+    var dl = du.download || { state: "idle" };
+    var activeDownload = dl.state === "downloading" || dl.state === "verifying" || dl.state === "ready" || dl.state === "failed";
+    if (!activeDownload && state.desktopUpdateDismissedVersion === du.latest_version) return "";
+
+    var headline = "发现新版本 v" + du.latest_version + "（当前 v" + (du.current_version || "") + "）";
+    var bodyHtml = "";
+    var actionsHtml = "";
+
+    if (dl.state === "downloading" || dl.state === "verifying") {
+      var pct = Math.max(0, Math.min(100, Math.round(Number(dl.percent) || 0)));
+      var detail = dl.state === "verifying"
+        ? "正在校验 SHA-256 完整性…"
+        : (dl.total_bytes
+          ? "正在下载 " + (dl.asset_name || "新版安装包") + " · " + pct + "%（" + formatTransfer(dl.downloaded_bytes) + " / " + formatTransfer(dl.total_bytes) + "）"
+          : "正在下载新版安装包… " + formatTransfer(dl.downloaded_bytes));
+      bodyHtml =
+        '<div class="desktop-update-progress">' +
+        '<progress class="recording-progress-bar" aria-label="下载更新进度" value="' + pct + '" max="100"></progress>' +
+        '<span>' + esc(detail) + '</span>' +
+        '</div>';
+      actionsHtml = button("前往发布页", "desktop-update-open-release", { small: true, quiet: true });
+    } else if (dl.state === "ready") {
+      var verifyText = dl.verified ? "（SHA-256 校验通过）" : "";
+      bodyHtml =
+        '<p class="desktop-update-desc is-ready">✓ 安装包已下载并自动打开' + esc(verifyText) +
+        '：请将弹出窗口中的 <strong>Coton</strong> 拖入「应用程序」替换旧版，重新打开即可完成更新（课程、笔记与配置会完整保留）。</p>';
+      actionsHtml =
+        button("重新打开安装包", "desktop-update-open-dmg", { small: true, primary: true }) +
+        button("前往发布页", "desktop-update-open-release", { small: true, quiet: true }) +
+        button("收起提示", "desktop-update-dismiss", { small: true, quiet: true, attrs: { "data-version": du.latest_version } });
+    } else {
+      var notesLine = du.release_notes ? du.release_notes + " · " : "";
+      bodyHtml =
+        '<p class="desktop-update-desc">' +
+        esc(notesLine + "更新不会影响你的课程、笔记、模型配置与账号数据。") +
+        '</p>' +
+        (dl.state === "failed" && dl.error
+          ? '<p class="desktop-update-error" role="alert">' + esc(dl.error) + '</p>'
+          : "");
+      actionsHtml =
+        (du.can_download_dmg
+          ? button(dl.state === "failed" ? "重试一键下载" : "一键下载并打开安装包", "desktop-update-download", { small: true, primary: true })
+          : button("前往下载新版", "desktop-update-open-release", { small: true, primary: true })) +
+        (du.can_download_dmg ? button("前往发布页", "desktop-update-open-release", { small: true, quiet: true }) : "") +
+        button("暂不提示", "desktop-update-dismiss", { small: true, quiet: true, attrs: { "data-version": du.latest_version } });
+    }
+
+    return (
+      '<section class="desktop-update-banner" data-block="desktop-update" role="status" aria-live="polite">' +
+      '<div class="desktop-update-head">' +
+      '<span class="desktop-update-badge">有可用更新</span>' +
+      '<strong>' + esc(headline) + '</strong>' +
+      '</div>' +
+      bodyHtml +
+      '<div class="desktop-update-actions">' + actionsHtml + '</div>' +
+      '</section>'
+    );
+  }
+
   function updateCard() {
     var copy = COPY.update;
+    var du = state.desktopUpdate;
     var u = state.update;
-    if (!u || !u.current_version) return "";
-    if (!u.supported) {
+    var currentVersion = (du && du.current_version) || (u && (u.current_version || u.version)) || "";
+    if (!currentVersion) return "";
+
+    if (du && du.repo) {
+      var dl = du.download || { state: "idle" };
+      var statusText = state.desktopUpdateChecking
+        ? "正在检查更新…"
+        : du.available && du.latest_version
+          ? (dl.state === "downloading"
+            ? "正在下载 v" + du.latest_version + " (" + Math.round(Number(dl.percent) || 0) + "%)"
+            : dl.state === "verifying"
+              ? "正在校验安装包…"
+              : dl.state === "ready"
+                ? "v" + du.latest_version + " 安装包已就绪"
+                : "发现新版本 v" + du.latest_version)
+          : du.status === "unavailable"
+            ? "离线或暂无法连接 GitHub"
+            : copy.up_to_date;
+      var cardAction = du.available && du.latest_version
+        ? (dl.state === "ready"
+          ? button("打开安装包", "desktop-update-open-dmg", { small: true, primary: true })
+          : dl.state === "downloading" || dl.state === "verifying"
+            ? ""
+            : du.can_download_dmg
+              ? button("一键更新", "desktop-update-download", { small: true, primary: true })
+              : button("前往更新", "desktop-update-open-release", { small: true, primary: true }))
+        : button(state.desktopUpdateChecking ? "检查中…" : "检查更新", "desktop-update-check", {
+            small: true,
+            quiet: true,
+            disabled: Boolean(state.desktopUpdateChecking)
+          });
       return (
-        '<div class="update-card"><div class="account-name">' +
-        esc(template(copy.version, { version: u.current_version })) +
-        '</div><p>' +
+        '<div class="update-card' + (du.available ? " is-available" : "") + '" data-block="update">' +
+        '<div class="update-card-row"><div class="account-name">' +
+        esc(template(copy.version, { version: currentVersion })) +
+        '</div>' + cardAction + '</div>' +
+        '<p class="update-card-status">' + esc(statusText) + '</p>' +
+        '</div>'
+      );
+    }
+
+    var legacyStatus = u && u.status;
+    var legacyAvailable = u && (u.available_version || u.latest_version);
+    if (!legacyStatus || legacyStatus === "desktop_managed" || legacyStatus === "unavailable") {
+      return (
+        '<div class="update-card" data-block="update"><div class="account-name">' +
+        esc(template(copy.version, { version: currentVersion })) +
+        '</div><p class="update-card-status">' +
         esc(copy.desktop_managed) +
         "</p></div>"
       );
     }
-    var status = u.available
-      ? template(copy.available, { version: u.latest_version })
+    var isAvailable = legacyStatus === "available" || legacyStatus === "requested" || legacyStatus === "deferred";
+    var status = isAvailable && legacyAvailable
+      ? template(copy.available, { version: legacyAvailable })
       : copy.up_to_date;
-    var action = u.available
-      ? button(u.requested ? copy.requested : u.deferred ? copy.retry : copy.action, "update", {
+    var action = isAvailable && legacyAvailable
+      ? button(legacyStatus === "requested" ? copy.requested : legacyStatus === "deferred" ? copy.retry : copy.action, "request-update", {
           small: true,
-          disabled: u.requested,
-          attrs: { "data-version": u.latest_version }
+          disabled: legacyStatus === "requested",
+          attrs: { "data-version": legacyAvailable }
         })
       : "";
     return (
-      '<div class="update-card"><div class="account-name">' +
-      esc(template(copy.version, { version: u.current_version })) +
-      "</div><p>" +
+      '<div class="update-card" data-block="update"><div class="account-name">' +
+      esc(template(copy.version, { version: currentVersion })) +
+      '</div><p class="update-card-status">' +
       esc(status) +
       "</p>" +
       action +
       "</div>"
     );
+  }
+
+  function startDesktopUpdateDownload() {
+    writeDismissedUpdateVersion("");
+    return requestJson("/api/update/desktop/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    }).then(function (result) {
+      if (!result.ok) {
+        var err = (result.body && result.body.detail) || "启动下载失败，请前往发布页手动下载。";
+        showToast(err);
+        return;
+      }
+      if (result.body) {
+        state.desktopUpdate = result.body;
+        render();
+        scheduleDesktopUpdatePoll();
+      }
+      showToast("正在后台下载新版安装包，完成后将自动打开。");
+    });
+  }
+
+  function openDesktopReleasePage() {
+    return requestJson("/api/update/desktop/open-release", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    }).then(function (result) {
+      if (!result.ok) {
+        showToast((result.body && result.body.detail) || "无法打开浏览器，请手动访问 GitHub Releases。");
+        return;
+      }
+      showToast("已在浏览器中打开发布页。");
+    });
+  }
+
+  function openDesktopDownloadedDmg() {
+    return requestJson("/api/update/desktop/open-dmg", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    }).then(function (result) {
+      if (!result.ok) {
+        showToast((result.body && result.body.detail) || "未找到安装包，请重新下载。");
+        return;
+      }
+      showToast("已打开新版安装包，请将 Coton 拖入「应用程序」替换旧版。");
+    });
+  }
+
+  function checkDesktopUpdateManual() {
+    if (state.desktopUpdateChecking) return Promise.resolve();
+    return loadDesktopUpdate(true).then(function (du) {
+      if (du && du.available && du.latest_version) {
+        writeDismissedUpdateVersion("");
+        render();
+        showToast("发现新版本 v" + du.latest_version + "，可点击「一键更新」下载。");
+      } else if (du && du.status === "up_to_date") {
+        render();
+        showToast("当前已是最新版本 v" + du.current_version + "。");
+      } else {
+        render();
+        showToast("暂无法连接到 GitHub 检查更新，请检查网络或代理后重试。");
+      }
+    });
+  }
+
+  function dismissDesktopUpdate(version) {
+    if (version) writeDismissedUpdateVersion(version);
+    render();
   }
 
   function requestUpdate(version) {
@@ -4938,8 +5185,7 @@
     }).then(function (result) {
       if (!result.ok) return showToast(COPY.update.request_failed);
       var status = result.body && result.body.status;
-      state.update.requested = status === "requested";
-      state.update.deferred = status === "deferred";
+      if (state.update) state.update.status = status;
       render();
       showToast(status === "deferred" ? COPY.update.deferred : COPY.update.requested);
     });
@@ -5005,6 +5251,7 @@
       activeModelSummaryCard("mobile") + updateCard() + supportCard() +
       '</div></details></header>' +
       '<main class="main"><div class="main-inner">' +
+      desktopUpdateBanner() +
       content +
       "</div></main></div>"
     );
@@ -5154,11 +5401,6 @@
     var total = Math.max(0, Number(task.progress_total) || 0);
     var remaining = Math.max(0, Number(task.progress_remaining) || (total ? total - done : 0));
     var isNoteUnit = isNoteProgressUnit(task.progress_unit);
-    var overallPercent = task.kind === "process" && typeof task.progress_percent === "number" &&
-      task.progress_percent > 0;
-    var percent = overallPercent
-      ? (task.state === "done" ? 100 : Math.max(1, Math.min(99, Math.round(task.progress_percent))))
-      : (total ? Math.min(100, Math.round(done / total * 100)) : 0);
     var detail = task.progress_unit === "bytes"
       ? (total ? formatTransfer(done) + " / " + formatTransfer(total) : formatTransfer(task.bytes_done))
       : task.progress_unit === "segments" ? done + " / " + total + " 段录像"
@@ -5176,10 +5418,19 @@
     if (task.speed_bps && (task.progress_unit === "bytes" || task.progress_unit === "segments")) {
       detail += " · " + formatTransfer(task.speed_bps) + "/秒";
     }
+    // Keep the lecture bar determinate even while switching between stages.
+    if (task.kind === "process" || task.kind === "refine") {
+      var overall = task.state === "done" ? 100 :
+        Math.max(0, Math.min(99, Math.round(Number(task.progress_percent) || 0)));
+      var showDetail = task.progress_unit === "audio_extract" || task.progress_unit === "audio_parts";
+      var summary = "总进度 " + overall + "%" + (showDetail ? " · " + detail : "");
+      return '<div class="recording-progress"><progress class="recording-progress-bar" aria-label="总进度" ' +
+        'value="' + overall + '" max="100"></progress><span>' + esc(summary) + '</span></div>';
+    }
+    var percent = total ? Math.min(100, Math.round(done / total * 100)) : 0;
     if (task.current_item) detail += " · " + task.current_item;
     return '<div class="recording-progress"><progress class="recording-progress-bar" aria-label="' + esc(campusReadError(task.stage)) + '进度" ' +
-      (overallPercent ? 'value="' + esc(percent) + '" max="100"'
-        : total ? 'value="' + esc(done) + '" max="' + esc(total) + '"' : '') + '></progress>' +
+      (total ? 'value="' + esc(done) + '" max="' + esc(total) + '"' : '') + '></progress>' +
       '<span>' + esc(total ? percent + "% · " + detail : detail) + '</span></div>';
   }
 
@@ -5195,7 +5446,7 @@
       task.progress_unit === "audio_parts" ? "音频流式转写" : (task.stage || "转写并生成笔记");
     var stepPrefix = task.stage_total
       ? "第 " + Math.max(1, Number(task.stage_index) || 1) + "/" + task.stage_total + " 步 · " : "";
-    var message = task.state === "running" ? stepPrefix + "正在" + activeStage + "…" :
+    var message = task.state === "running" ? stepPrefix + "正在" + activeStage.replace(/^正在/, "").replace(/…+$/, "") + "…" :
       task.state === "done" || task.state === "partial" || task.state === "cancelled" ? task.stage : task.error || "处理未完成，请稍后重试。";
     if ((task.kind === "sync" || task.kind === "summary") && task.state === "done" && Number(task.summary_created) === 0 && Number(task.summary_existing) > 0)
       message = (task.kind === "sync" ? "课程目录更新完成；" : "") + "复用已有课程总结 " + task.summary_existing + " 页，本轮未生成新总结。";
@@ -6435,6 +6686,11 @@
       saveModelSettings();
     }
     else if (action === "request-update") requestUpdate(target.dataset.version);
+    else if (action === "desktop-update-download") startDesktopUpdateDownload();
+    else if (action === "desktop-update-open-release") openDesktopReleasePage();
+    else if (action === "desktop-update-open-dmg") openDesktopDownloadedDmg();
+    else if (action === "desktop-update-check") checkDesktopUpdateManual();
+    else if (action === "desktop-update-dismiss") dismissDesktopUpdate(target.dataset.version);
     else if (action === "revoke-notion") disconnectNotion();
     else if (action === "connect-notion") connectNotion();
     else if (action === "open-dashboard") openDashboard();

@@ -75,6 +75,16 @@ class CampusLoginRejected(RuntimeError):
     """IAAA refused the supplied credentials; never include its private response."""
 
 
+class CampusSessionExpired(CampusLoginRejected):
+    """Saved Blackboard cookie/QR session expired and requires signing in again."""
+
+
+EXPIRED_COOKIE_SESSION_MESSAGE = (
+    "教学网登录状态已过期（扫码或 Cookie 登录有效期通常为数小时），"
+    "请前往「教学网连接」重新扫码或重新登录。"
+)
+
+
 COOKIE_AUTH_SENTINEL = "__cookie_auth__"
 _COOKIE_VERIFY_PATH = "/webapps/portal/execute/tabs/tabAction?tab_tab_group_id=_1_1"
 
@@ -121,17 +131,7 @@ def _build_cookie_session(raw_cookie: str, *, verify: bool = False) -> httpx.Cli
     if verify:
         try:
             resp = client.get(_COOKIE_VERIFY_PATH)
-            final_host = (resp.url.host or "").lower()
-            final_path = (resp.url.path or "").lower()
-            body_head = resp.text[:4000].lower()
-            if (
-                resp.status_code in (401, 403)
-                or final_host != _BB_HOST
-                or "/webapps/login" in final_path
-                or "bb-sso-bblearn" in final_path
-                or "iaaa.pku.edu.cn" in final_host
-                or ('name="user_id"' in body_head and 'name="password"' in body_head)
-            ):
+            if resp.status_code == 403 or is_blackboard_login_response(resp):
                 client.close()
                 raise CampusLoginRejected(
                     "教学网浏览器 Cookie 无效或已过期：请确认浏览器中已登录 course.pku.edu.cn 且能看到课程页面，再重新复制最新 Cookie。"
@@ -141,6 +141,7 @@ def _build_cookie_session(raw_cookie: str, *, verify: bool = False) -> httpx.Cli
         except Exception:
             client.close()
             raise
+    _attach_cookie_expiry_guard(client)
     return client
 
 
@@ -340,6 +341,70 @@ def _is_expired_auth_response(request: httpx.Request, response: httpx.Response) 
             or "bb-sso-bblearn" in location
         )
     return False
+
+
+def is_blackboard_login_response(response: httpx.Response) -> bool:
+    """Return True when a Blackboard HTTP response indicates an expired/unauthenticated session."""
+    if response.status_code == 401:
+        return True
+    if response.status_code in (301, 302, 303, 307, 308):
+        location = (response.headers.get("location") or "").strip().lower()
+        if location and (
+            "iaaa.pku.edu.cn" in location
+            or "/webapps/login" in location
+            or "bb-sso-bblearn" in location
+        ):
+            return True
+    url = getattr(response, "url", None)
+    final_host = (url.host or "").lower() if url is not None else ""
+    final_path = (url.path or "").lower() if url is not None else ""
+    if "iaaa.pku.edu.cn" in final_host:
+        return True
+    if final_host and final_host != _BB_HOST and not final_host.endswith(".pku.edu.cn"):
+        return False
+    if final_host == _BB_HOST and (
+        "/webapps/login" in final_path or "bb-sso-bblearn" in final_path
+    ):
+        return True
+    try:
+        body_head = response.text[:4000].lower()
+    except Exception:
+        body_head = ""
+    if (
+        ('name="user_id"' in body_head and 'name="password"' in body_head)
+        or "iaaa.pku.edu.cn/iaaa/oauthlogin" in body_head
+    ):
+        return True
+    return False
+
+
+class _CookieSessionExpiryTransport(httpx.BaseTransport):
+    """Fail fast with CampusSessionExpired when a saved Cookie/QR session is rejected by Blackboard."""
+
+    def __init__(self, inner: httpx.BaseTransport) -> None:
+        self._inner = inner
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        response = self._inner.handle_request(request)
+        if _is_expired_auth_response(request, response):
+            response.close()
+            raise CampusSessionExpired(EXPIRED_COOKIE_SESSION_MESSAGE)
+        return response
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def _attach_cookie_expiry_guard(client: object) -> None:
+    if not isinstance(client, httpx.Client):
+        return
+    transport = getattr(client, "_transport", None)
+    if (
+        not isinstance(transport, httpx.BaseTransport)
+        or isinstance(transport, _CookieSessionExpiryTransport)
+    ):
+        return
+    client._transport = _CookieSessionExpiryTransport(transport)
 
 
 class _AutoReloginTransport(httpx.BaseTransport):

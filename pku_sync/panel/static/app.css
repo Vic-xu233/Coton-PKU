@@ -1006,6 +1006,19 @@ h1, h2, h3, p { margin-top: 0; }
 .sidebar-support-text { margin: 0; word-break: break-all; }
 .sidebar-support-text a { color: #1f6f4a; font-weight: 600; text-decoration: none; }
 .sidebar-support-text a:hover { text-decoration: underline; }
+.update-card { margin-top: 8px; padding: 10px 12px; border: 1px solid #d9e6de; border-radius: 10px; background: #fafdfb; font-size: 12px; line-height: 1.45; color: #466053; }
+.update-card.is-available { border-color: #96cbb0; background: #eef8f2; }
+.update-card-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.update-card .account-name { font-weight: 700; color: #1b4b34; font-size: 12px; }
+.update-card-status { margin: 4px 0 0; font-size: 11.5px; color: #526b5e; }
+.desktop-update-banner { margin: 0 0 16px; padding: 14px 16px; border: 1px solid #9ad0b4; border-radius: 14px; background: linear-gradient(135deg, #f0faf4 0%, #f8fcfa 100%); box-shadow: 0 2px 10px rgba(27, 75, 52, 0.06); }
+.desktop-update-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: #164830; font-size: 14px; }
+.desktop-update-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; background: #1f6f4a; color: #fff; font-size: 11px; font-weight: 600; }
+.desktop-update-desc { margin: 6px 0 0; font-size: 12.5px; line-height: 1.55; color: #365245; }
+.desktop-update-desc.is-ready { color: #175437; }
+.desktop-update-error { margin: 6px 0 0; font-size: 12px; color: #b42318; }
+.desktop-update-progress { margin: 8px 0 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: #2b4c3d; }
+.desktop-update-actions { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .home-setup { margin: 20px 0 0; padding: 24px; background: #fcfefd; }
 .home-setup-header { display: flex; gap: 14px; align-items: flex-start; }
 .home-notion-mark { display: grid; place-items: center; flex: 0 0 44px; height: 44px; background: white; border: 1px solid #cad9d0; border-radius: 12px; font: 700 27px Georgia, serif; color: #26372e; }

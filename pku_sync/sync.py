@@ -138,8 +138,12 @@ def sync_course(
 
 def _step(report: SyncReport, label: str, action):
     """Run one stage; a failure is recorded and the rest of the sync continues."""
+    from .auth import CampusLoginRejected
+
     try:
         return action()
+    except CampusLoginRejected:
+        raise
     except ToolUnavailable as exc:
         report.notes.append(f"{label}: {exc}")
         return None
@@ -282,9 +286,13 @@ def _write_recordings(
         return
 
     if resolve:
+        from .auth import CampusLoginRejected
+
         for recording in recordings:
             try:
                 resolve_media(client, recording)
+            except CampusLoginRejected:
+                raise
             except Exception as exc:
                 recording.unavailable_reason = str(exc)
 

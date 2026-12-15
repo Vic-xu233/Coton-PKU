@@ -80,6 +80,9 @@
     },
     batchOrganize: null,
     update: null,
+    desktopUpdate: null,
+    desktopUpdateChecking: false,
+    desktopUpdateDismissedVersion: "",
     connection: {
       state: "disconnected",
       connected: false,
@@ -278,10 +281,77 @@
     }
   }
 
-  function loadUpdate() {
-    return requestJson("/api/update").then(function (result) {
-      state.update = result.ok && result.body ? result.body : null;
+  var desktopUpdatePollTimer = null;
+
+  function readDismissedUpdateVersion() {
+    try {
+      return window.localStorage ? (window.localStorage.getItem("coton.dismissedUpdateVersion") || "") : "";
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function writeDismissedUpdateVersion(version) {
+    state.desktopUpdateDismissedVersion = version || "";
+    try {
+      if (window.localStorage) {
+        if (version) window.localStorage.setItem("coton.dismissedUpdateVersion", version);
+        else window.localStorage.removeItem("coton.dismissedUpdateVersion");
+      }
+    } catch (_e) {
+      // ignore storage errors
+    }
+  }
+
+  function scheduleDesktopUpdatePoll() {
+    if (desktopUpdatePollTimer) {
+      clearTimeout(desktopUpdatePollTimer);
+      desktopUpdatePollTimer = null;
+    }
+    var du = state.desktopUpdate;
+    var dl = du && du.download;
+    if (!dl || (dl.state !== "downloading" && dl.state !== "verifying")) return;
+    desktopUpdatePollTimer = setTimeout(function () {
+      desktopUpdatePollTimer = null;
+      requestJson("/api/update/desktop").then(function (result) {
+        if (result.ok && result.body) {
+          state.desktopUpdate = result.body;
+          render();
+          scheduleDesktopUpdatePoll();
+        }
+      }).catch(function () {});
+    }, 650);
+  }
+
+  function loadDesktopUpdate(force) {
+    state.desktopUpdateDismissedVersion = readDismissedUpdateVersion();
+    var path = force ? "/api/update/desktop?refresh=1" : "/api/update/desktop";
+    if (force) {
+      state.desktopUpdateChecking = true;
+      render();
+    }
+    return requestJson(path).then(function (result) {
+      state.desktopUpdateChecking = false;
+      if (result.ok && result.body) {
+        state.desktopUpdate = result.body;
+        scheduleDesktopUpdatePoll();
+      }
+      return state.desktopUpdate;
+    }).catch(function () {
+      state.desktopUpdateChecking = false;
+      return null;
     });
+  }
+
+  function loadUpdate() {
+    return Promise.all([
+      requestJson("/api/update").then(function (result) {
+        state.update = result.ok && result.body ? result.body : null;
+      }).catch(function () {
+        state.update = null;
+      }),
+      loadDesktopUpdate(false)
+    ]);
   }
 
   function loadConnection() {

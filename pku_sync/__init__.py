@@ -5,7 +5,7 @@ import sys
 
 __all__ = ["config", "auth", "discover", "recordings", "materials", "manifest"]
 
-__version__ = "0.1.73"
+__version__ = "0.1.69"
 
 if sys.platform == "darwin" and os.environ.get("PKU_DESKTOP_APP") == "1":
     from .mac_whisper import activate

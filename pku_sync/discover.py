@@ -13,6 +13,12 @@ from collections import Counter
 
 import httpx
 
+from .auth import (
+    CampusLoginRejected,
+    CampusSessionExpired,
+    EXPIRED_COOKIE_SESSION_MESSAGE,
+    is_blackboard_login_response,
+)
 from .models import Course
 
 BB_API = "/learn/api/public/v1"
@@ -38,14 +44,20 @@ _TERM_RE = re.compile(r"^(\d{5})-")
 
 def discover_courses(client: httpx.Client) -> list[Course]:
     found: dict[str, Course] = {}
+    auth_error: CampusLoginRejected | None = None
     for strategy in (_from_rest, _from_portal):
         try:
             for course in strategy(client):
                 found.setdefault(course.course_id, course)
+        except CampusLoginRejected as exc:
+            auth_error = exc
+            continue
         except Exception:
             # A single unavailable strategy must not abort discovery; the
             # `source` field on the results shows which ones contributed.
             continue
+    if not found and auth_error is not None:
+        raise auth_error
     return assign_directories(sorted(found.values(), key=lambda c: (c.name, c.course_id)))
 
 
@@ -101,6 +113,8 @@ def _from_rest(client: httpx.Client) -> list[Course]:
         f"{BB_API}/users/me/courses",
         params={"expand": "course", "limit": "200"},
     )
+    if is_blackboard_login_response(resp):
+        raise CampusSessionExpired(EXPIRED_COOKIE_SESSION_MESSAGE)
     resp.raise_for_status()
     courses: list[Course] = []
     for membership in resp.json().get("results", []):
@@ -137,6 +151,8 @@ def _from_portal(client: httpx.Client) -> list[Course]:
     for page in _PORTAL_PAGES:
         try:
             resp = client.get(page)
+            if is_blackboard_login_response(resp):
+                raise CampusSessionExpired(EXPIRED_COOKIE_SESSION_MESSAGE)
             resp.raise_for_status()
         except httpx.HTTPError:
             continue

@@ -26,6 +26,11 @@ import time
 
 import httpx
 
+from .auth import (
+    CampusSessionExpired,
+    EXPIRED_COOKIE_SESSION_MESSAGE,
+    is_blackboard_login_response,
+)
 from .models import Recording
 
 _RESOLVE_RETRY_DELAY = 1.0
@@ -61,6 +66,8 @@ def list_recordings(client: httpx.Client, course_id: str) -> list[Recording]:
             "editPaging": "true",
         },
     )
+    if is_blackboard_login_response(resp):
+        raise CampusSessionExpired(EXPIRED_COOKIE_SESSION_MESSAGE)
     resp.raise_for_status()
     if (sum(label in resp.text for label in _HEADERS) < 2
             and not re.search(
@@ -147,6 +154,8 @@ def _resolve_media_once(client: httpx.Client, recording: Recording) -> Recording
         return recording
 
     play_page = client.get(f"{BB_ORIGIN}{STREAM_BASE}/{recording.play_url.lstrip('/')}")
+    if is_blackboard_login_response(play_page):
+        raise CampusSessionExpired(EXPIRED_COOKIE_SESSION_MESSAGE)
     play_page.raise_for_status()
 
     cas_match = _CAS_IFRAME_RE.search(play_page.text)
@@ -160,6 +169,8 @@ def _resolve_media_once(client: httpx.Client, recording: Recording) -> Recording
         return recording
 
     landed = client.get(_unescape(cas_match.group(1)), headers={"Referer": f"{BB_ORIGIN}/"})
+    if is_blackboard_login_response(landed):
+        raise CampusSessionExpired(EXPIRED_COOKIE_SESSION_MESSAGE)
     landed.raise_for_status()
 
     query = dict(

@@ -1132,6 +1132,11 @@
       saveModelSettings();
     }
     else if (action === "request-update") requestUpdate(target.dataset.version);
+    else if (action === "desktop-update-download") startDesktopUpdateDownload();
+    else if (action === "desktop-update-open-release") openDesktopReleasePage();
+    else if (action === "desktop-update-open-dmg") openDesktopDownloadedDmg();
+    else if (action === "desktop-update-check") checkDesktopUpdateManual();
+    else if (action === "desktop-update-dismiss") dismissDesktopUpdate(target.dataset.version);
     else if (action === "revoke-notion") disconnectNotion();
     else if (action === "connect-notion") connectNotion();
     else if (action === "open-dashboard") openDashboard();

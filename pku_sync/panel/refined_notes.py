@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -1399,6 +1399,7 @@ def generate_refined_lecture_note(
     platform_service: Any,
     force: bool = False,
     settings: Any = None,
+    progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Generate and persist an AI-refined, chit-chat-free exam lecture handout."""
     cleaned_raw = (raw_markdown or "").strip()
@@ -1426,6 +1427,8 @@ def generate_refined_lecture_note(
     if platform_service is None or not hasattr(platform_service, "refine_note"):
         raise ValueError("AI 精编服务尚未就绪，请先在「模型配置」中完成设置。")
 
+    if progress:
+        progress(5, "准备精编材料")
     safe_cid = re.sub(r"[^A-Za-z0-9_:.-]+", "_", str(course_id or "course"))[:40] or "course"
     safe_rid = re.sub(r"[^A-Za-z0-9_:.-]+", "_", str(recording_id or "rec"))[:40] or "rec"
     notes_sha = _sha256_text(cleaned_raw)
@@ -1455,6 +1458,8 @@ def generate_refined_lecture_note(
     remaining_budget = max(0, MAX_MERGED_VISUALS - len(merged_visuals))
     merged_visuals.extend(_downsample_visual_candidates(extra_visuals, remaining_budget))
 
+    if progress:
+        progress(20, "识别课件与板书")
     ocr_by_file, slide_visual_ocr, _vision_pts = _extract_slide_visual_ocr(
         job,
         merged_visuals,
@@ -1501,12 +1506,16 @@ def generate_refined_lecture_note(
         model=selected_model,
         operation_context=context,
     )
+    if progress:
+        progress(50, "生成精编讲义")
     response = platform_service.refine_note(
         user_json,
         system=REFINED_NOTE_SYSTEM,
         operation_context=context,
     )
     raw_refined = str((response or {}).get("content") or "")
+    if progress:
+        progress(90, "整理讲义配图")
     sanitized = _sanitize_refined_markdown(raw_refined, allowed_urls)
     if not sanitized:
         raise ValueError("AI 未返回有效的精编讲义内容，请稍后重试。")
@@ -1529,6 +1538,8 @@ def generate_refined_lecture_note(
         "slide_ocr_count": len(slide_visual_ocr),
         "courseware": cw_summary,
     }
+    if progress:
+        progress(98, "保存精编讲义")
     _atomic_write_text(job.directory / REFINED_NOTE_FILENAME, sanitized)
     _atomic_write_text(
         job.directory / REFINED_META_FILENAME,
