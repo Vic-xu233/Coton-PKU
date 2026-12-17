@@ -13,6 +13,7 @@
   <a href="https://github.com/Vic-xu233/Coton-PKU/releases">查看全部历史版本</a>
 </p>
 
+- **致谢与开源协议**：Coton（Course to Notes）由 `kiwi_Vic` 基于 [Suiseiseki-2016/PKU-All-in-One](https://github.com/Suiseiseki-2016/PKU-All-in-One) v0.1.68 利用Gemini独立开发和维护，与北京大学及上游项目均无隶属关系，项目原作者构建了免部署在线云端网页版工作台：https://pku.aeoluswu.info，并为新注册用户提供了免费生成次数，本人在次数用完后基于作者的源代码clone构建了此本地版本，实现压缩包解压开箱即用等多种功能升级和细节优化。
 ## 导出讲义效果预览
 
 以下均为 Coton 根据真实课堂回放自动生成的精编考点讲义 PDF 实拍样例（支持考点速览、对比表格、自动流程图解与数学公式排版）：
