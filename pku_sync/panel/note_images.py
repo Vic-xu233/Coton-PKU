@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import os
+import shutil
 import re
 import uuid
 from pathlib import Path
@@ -508,12 +510,14 @@ def _sample_window(video: Path, folder: Path, start: float, end: float) -> list[
                 if (not ok or not math.isfinite(actual)
                         or abs(actual - stamp) > max(.1, 1 / fps)):
                     continue
-                folder.mkdir(parents=True, exist_ok=True)
-                staged = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+                from ..storage_paths import win_long_path
+                win_long_path(folder).mkdir(parents=True, exist_ok=True)
+                safe_path = win_long_path(path)
+                staged = win_long_path(path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp"))
                 try:
                     if not _write_jpeg(cv2, staged, frame):
                         raise NoteFrameError("课堂画面保存失败；文字笔记已保留，请重试。")
-                    staged.replace(path)
+                    staged.replace(safe_path)
                 finally:
                     staged.unlink(missing_ok=True)
             score = _visual_score(path)
@@ -933,9 +937,12 @@ def has_pruned_keyframes(directory: Path) -> bool:
     return isinstance(index, dict) and index.get("pruned_after_refine") is True
 
 
-def _published_note_files(directory):
-    paths = [p for p in directory.glob("*.md")
-             if p.name.startswith(("notes", "refined_notes", "refined-notes"))]
+def _published_note_files(directory: Path) -> dict[Path, int]:
+    paths = [
+        p
+        for p in directory.glob("*.md")
+        if p.name.startswith(("notes", "refined_notes", "refined-notes"))
+    ]
     legacy = directory / "refined-notes.json"
     if legacy.is_file():
         paths.append(legacy)
@@ -949,31 +956,39 @@ def _published_images(job, visuals, course_id, recording_id, markdown, note_file
     texts = [markdown]
     placements = list(visuals)
     for path in note_files:
-        text = path.read_text("utf-8")
+        text = path.read_text("utf-8", errors="ignore")
         texts.append(text)
         if path.name in ("refined_notes.md", "refined-notes.md"):
             has_time = bool(re.search(r"\[\d{1,2}:\d{2}", text))
             if has_time or "![" not in text:
-                placements.extend(build_note_visual_sections(
-                    job, course_id, recording_id, text, fast_only=not has_time,
-                ) or [])
+                placements.extend(
+                    build_note_visual_sections(
+                        job, course_id, recording_id, text, fast_only=not has_time,
+                    )
+                    or []
+                )
 
-    names = set()
-    slides = set()
+    names: set[str] = set()
+    slides: set[str] = set()
 
-    def add_slide(url):
+    def add_slide(url: str) -> None:
         if "/slide-page?" in url:
-            qs = parse_qs(urlsplit(url.replace("&amp;", "&")).query)
-            title = qs["file"][0]
-            page = int(qs["page"][0])
-            slides.add(_slide_cache(job, title, page).name)
+            try:
+                qs = parse_qs(urlsplit(url.replace("&amp;", "&")).query)
+                title = qs["file"][0]
+                page = int(qs["page"][0])
+                slides.add(_slide_cache(job, title, page).name)
+            except (KeyError, ValueError, IndexError):
+                pass
 
     for item in placements:
-        add_slide(item.get("slide_url") or "")
+        if not isinstance(item, dict):
+            continue
+        add_slide(str(item.get("slide_url") or ""))
         for field in ("frame_file", "frame_url"):
             value = item.get(field)
             if value:
-                names.add(Path(unquote(value.split("?", 1)[0])).name)
+                names.add(Path(unquote(str(value).split("?", 1)[0])).name)
 
     for text in texts:
         for url in re.findall(r'/slide-page\?[^)\s>"\x27]+', text):
@@ -988,7 +1003,7 @@ def _published_images(job, visuals, course_id, recording_id, markdown, note_file
     return names, slides
 
 
-def _prune_rendered_slides(job, slides):
+def _prune_rendered_slides(job, slides: set[str]) -> None:
     """Only discard identifiable renderings that can be recreated from a local PDF."""
     folder = job.directory / "keyframes" / "slides-cache"
     if folder.is_symlink() or not folder.is_dir():
@@ -1002,14 +1017,16 @@ def _prune_rendered_slides(job, slides):
             image.unlink(missing_ok=True)
 
 
-def _spare_frames(folder, rows, referenced, candidates, limit):
+def _spare_frames(folder: Path, rows: list[dict], referenced: set[str], candidates: list[dict], limit: int) -> set[str]:
     """Prefer legible boards and annotated or formula-rich OCR candidates."""
     if limit <= 0:
         return set()
-    hints = {}
+    hints: dict[str, dict] = {}
     for entry in candidates:
-        url = entry.get("file") or entry.get("url") or ""
-        if "/slide-page?" not in url:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("file") or entry.get("url") or "")
+        if url and "/slide-page?" not in url:
             hints[Path(unquote(url.split("?", 1)[0])).name] = entry
 
     ranked = []
@@ -1027,7 +1044,7 @@ def _spare_frames(folder, rows, referenced, candidates, limit):
         ranked.append((board, annotated, score, name))
 
     signatures = [_frame_content_signature(folder / name) for name in sorted(referenced)]
-    kept = set()
+    kept: set[str] = set()
     for _, _, _, name in sorted(ranked, reverse=True):
         sig = _frame_content_signature(folder / name)
         if sig is None or any(_are_near_duplicate_frames(sig, other) for other in signatures):
@@ -1040,16 +1057,38 @@ def _spare_frames(folder, rows, referenced, candidates, limit):
 
 
 def prune_unreferenced_keyframes(
-    job, visuals: list[dict] | None, markdown: str, *, course_id: str, recording_id: str,
-    candidates: list[dict], max_keep: int = MAX_RETAINED_KEYFRAMES,
+    job,
+    visuals: list[dict] | None,
+    markdown: str,
+    *,
+    course_id: str | None = None,
+    recording_id: str | None = None,
+    candidates: list[dict] | None = None,
+    max_keep: int | None = None,
 ) -> int:
-    """Commit a reduced index before unlinking any locally generated frames."""
+    """Commit a reduced index before unlinking unreferenced locally generated frames.
+
+    When called without ``course_id`` / ``recording_id``, preserves and delegates
+    to ``legacy_prune_unreferenced_keyframes`` for backwards compatibility.
+    """
+    if course_id is None or recording_id is None:
+        return legacy_prune_unreferenced_keyframes(
+            job, visuals, markdown, max_keep=48 if max_keep is None else max_keep
+        )
+
     from ..note_editor import write_json
 
+    limit_keep = MAX_RETAINED_KEYFRAMES if max_keep is None else max_keep
     folder = job.directory / "keyframes"
     index_path = folder / "index.json"
-    if (visuals is None or max_keep < 1 or folder.is_symlink() or index_path.is_symlink()
-            or not index_path.is_file() or _shared_seed_recording_dir(job) is not None):
+    if (
+        visuals is None
+        or limit_keep < 1
+        or folder.is_symlink()
+        or index_path.is_symlink()
+        or not index_path.is_file()
+        or _shared_seed_recording_dir(job) is not None
+    ):
         return 0
     snapshot = index_path.read_bytes()
     index = json.loads(snapshot)
@@ -1060,16 +1099,19 @@ def prune_unreferenced_keyframes(
         if not isinstance(row, dict) or not isinstance(row.get("file"), str):
             return 0
         name = row["file"]
-        if (not re.fullmatch(r"frame_\d+_\d+m\d+s\.jpg", name)
-                or (folder / name).is_symlink() or not (folder / name).is_file()):
+        if (
+            not re.fullmatch(r"frame_\d+_\d+m\d+s\.jpg", name)
+            or (folder / name).is_symlink()
+            or not (folder / name).is_file()
+        ):
             return 0
 
     all_names = {row["file"] for row in rows}
     note_files = _published_note_files(job.directory)
     referenced, slides = _published_images(job, visuals, course_id, recording_id, markdown, note_files)
     referenced &= all_names
-    limit = min(MAX_SPARE_KEYFRAMES, max_keep - len(referenced))
-    keep = referenced | _spare_frames(folder, rows, referenced, candidates, limit)
+    limit = min(MAX_SPARE_KEYFRAMES, limit_keep - len(referenced))
+    keep = referenced | _spare_frames(folder, rows, referenced, list(candidates or []), limit)
     discard = all_names - keep
     if index_path.read_bytes() != snapshot or _published_note_files(job.directory) != note_files:
         return 0
@@ -1079,8 +1121,7 @@ def prune_unreferenced_keyframes(
         index["pruned_after_refine"] = True
         write_json(index_path, index)
 
-    # OCR text and slide timelines remain useful even without source JPEGs.
-    failed = set()
+    failed: set[str] = set()
     thumbs = folder / ".thumbs"
     for name in discard:
         try:
@@ -1090,7 +1131,6 @@ def prune_unreferenced_keyframes(
         except OSError:
             failed.add(name)
     if failed:
-        # Keep failed unlinks discoverable for the next refinement.
         index["keyframes"] = [row for row in rows if row["file"] in keep or row["file"] in failed]
         write_json(index_path, index)
     if not thumbs.is_symlink() and thumbs.is_dir():
@@ -1099,10 +1139,181 @@ def prune_unreferenced_keyframes(
                 thumb.unlink(missing_ok=True)
 
     _prune_rendered_slides(job, slides)
-    write_json(folder / ".visual-sections-cache.json", {
-        "sig": _visual_cache_signature(job, markdown), "visuals": visuals,
-    })
+    write_json(
+        folder / ".visual-sections-cache.json",
+        {"sig": _visual_cache_signature(job, markdown), "visuals": visuals},
+    )
     return len(discard - failed)
+
+
+def legacy_prune_unreferenced_keyframes(
+    job, visuals: list[dict] | None, markdown: str, *, max_keep: int = 48
+) -> int:
+    """Prune unreferenced redundant keyframes after processing while keeping cache consistency."""
+    if not visuals or max_keep < 1:
+        return 0
+    folder = job.directory / "keyframes"
+    if not folder.is_dir():
+        return 0
+
+    image_files = sorted(
+        p for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES
+    )
+    existing_names = {p.name for p in image_files}
+    thumbs_dir = folder / ".thumbs"
+    if len(image_files) <= max_keep:
+        shutil.rmtree(thumbs_dir, ignore_errors=True)
+        return 0
+
+    keep_names: set[str] = set()
+
+    def _add_name(candidate: str) -> None:
+        raw = str(candidate or "").strip()
+        if not raw:
+            return
+        name = Path(unquote(raw.split("?", 1)[0].split("#", 1)[0])).name
+        if name in existing_names:
+            keep_names.add(name)
+
+    for item in visuals:
+        if not isinstance(item, dict):
+            continue
+        _add_name(item.get("frame_file") or "")
+        f_url = str(item.get("frame_url") or "")
+        if "/frames/" in f_url:
+            _add_name(f_url.split("/frames/", 1)[1])
+
+    texts_to_scan = [markdown or ""]
+    for note_path in (
+        job.directory / "notes.md",
+        job.directory / "refined-notes.md",
+        job.directory / "refined-notes.json",
+    ):
+        if note_path.is_file():
+            try:
+                texts_to_scan.append(note_path.read_text("utf-8", errors="ignore"))
+            except OSError:
+                pass
+    for txt in texts_to_scan:
+        if not txt:
+            continue
+        for match in re.findall(r'/frames/([^)\s"\'?#]+)', txt):
+            _add_name(match)
+        for _, url in re.findall(r"!\[([^\]]*)\]\(([^\s)]+)\)", txt):
+            _add_name(url)
+
+    def _collect_json_refs(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str) and k in existing_names:
+                    keep_names.add(k)
+                if k in ("file", "frame_file", "filename", "path", "frame_url") and isinstance(v, str):
+                    if "/frames/" in v:
+                        _add_name(v.split("/frames/", 1)[1])
+                    else:
+                        _add_name(v)
+                else:
+                    _collect_json_refs(v)
+        elif isinstance(obj, list):
+            for entry in obj:
+                _collect_json_refs(entry)
+
+    for json_path in (
+        job.directory / "board-notes.json",
+        folder / "board-notes.json",
+        folder / "keyframe-matches.json",
+        folder / "slide-alignment.json",
+    ):
+        if json_path.is_file():
+            _collect_json_refs(_visual_json(json_path, None))
+
+    if not keep_names:
+        return 0
+
+    index_path = folder / "index.json"
+    raw_index = _visual_json(index_path, None) if index_path.is_file() else None
+    ordered_names: list[str] = []
+    seen_ordered: set[str] = set()
+    if raw_index is not None:
+        rows = _visual_rows(raw_index, "keyframes")
+        timed_rows: list[tuple[float, str]] = []
+        for idx, row in enumerate(rows):
+            fname = str(row.get("file") or row.get("frame_file") or "").strip()
+            if fname in existing_names and fname not in seen_ordered:
+                seen_ordered.add(fname)
+                try:
+                    ts = float(row.get("timestamp", idx))
+                except (TypeError, ValueError):
+                    ts = float(idx)
+                timed_rows.append((ts, fname))
+        timed_rows.sort(key=lambda pair: (pair[0], pair[1]))
+        ordered_names = [pair[1] for pair in timed_rows]
+    for p in image_files:
+        if p.name not in seen_ordered:
+            ordered_names.append(p.name)
+
+    remaining = [name for name in ordered_names if name not in keep_names]
+    slots_left = max_keep - len(keep_names)
+    if slots_left > 0 and remaining:
+        if len(remaining) <= slots_left:
+            keep_names.update(remaining)
+        else:
+            step = len(remaining) / float(slots_left)
+            for i in range(slots_left):
+                pick_idx = min(len(remaining) - 1, int(i * step + step * 0.5))
+                keep_names.add(remaining[pick_idx])
+
+    removed = 0
+    for p in image_files:
+        if p.name not in keep_names:
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+
+    shutil.rmtree(thumbs_dir, ignore_errors=True)
+
+    if removed > 0:
+        if raw_index is not None:
+            new_index = None
+            if isinstance(raw_index, list):
+                new_index = [
+                    r for r in raw_index
+                    if isinstance(r, dict) and str(r.get("file") or r.get("frame_file") or "") in keep_names
+                ]
+            elif isinstance(raw_index, dict) and isinstance(raw_index.get("keyframes"), list):
+                updated_rows = [
+                    r for r in raw_index["keyframes"]
+                    if isinstance(r, dict) and str(r.get("file") or r.get("frame_file") or "") in keep_names
+                ]
+                new_index = {**raw_index, "keyframes": updated_rows}
+            if new_index is not None:
+                from ..storage_paths import win_long_path
+                safe_idx = win_long_path(index_path)
+                tmp_idx = win_long_path(index_path.with_name(f".{index_path.name}.{uuid.uuid4().hex[:8]}.tmp"))
+                try:
+                    tmp_idx.write_text(json.dumps(new_index, ensure_ascii=False, indent=1), encoding="utf-8")
+                    os.replace(tmp_idx, safe_idx)
+                except OSError:
+                    tmp_idx.unlink(missing_ok=True)
+
+        from ..storage_paths import win_long_path
+        cache_file = folder / ".visual-sections-cache.json"
+        safe_cache = win_long_path(cache_file)
+        new_sig = _visual_cache_signature(job, markdown)
+        tmp_cache = win_long_path(cache_file.with_name(f".{cache_file.name}.{uuid.uuid4().hex[:8]}.tmp"))
+        try:
+            tmp_cache.write_text(
+                json.dumps({"sig": new_sig, "visuals": visuals}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp_cache, safe_cache)
+        except OSError:
+            tmp_cache.unlink(missing_ok=True)
+
+    return removed
 
 
 def _visual_cache_signature(

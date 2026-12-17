@@ -222,8 +222,8 @@
         gpuSummary = '<p class="form-note" role="alert">' + esc(la.error) + '</p>';
       }
 
-      if (insp && insp.managed_directory) {
-        gpuSummary += '<p class="form-note">Coton 专用组件与模型目录 <code>' + esc(insp.managed_directory) + '</code></p>';
+      if (insp && insp.model_cache_dir) {
+        gpuSummary += '<p class="form-note">本地模型缓存目录：<code>' + esc(insp.model_cache_dir) + '</code>（随 Coton 解压目录保存，不占 C 盘）</p>';
       }
       var installerBox = "";
       if (la.installerOpen && !jobRunning) {
@@ -281,9 +281,6 @@
       var installBtnLabel = cudaReady
         ? "重新检测 / 切换版本"
         : (fwReady ? "检测显卡并安装 GPU CUDA 加速" : "检测显卡并一键安装本地 Whisper");
-      if (insp && insp.managed_directory) {
-        installBtnLabel = fwReady ? "重新安装本地 Whisper" : "安装本地 Whisper（CPU）";
-      }
       var localActions =
         '<div class="local-asr-actions">' +
         button(la.loading ? "正在检测显卡…" : installBtnLabel, "open-local-asr-installer", { primary: !cudaReady, small: true, disabled: Boolean(jobRunning || la.loading) }) +
@@ -343,12 +340,16 @@
       (loading ? '<section class="panel" role="status">正在读取当前本机 .env 模型配置…</section>' : '') +
       (state.models && state.models.error ? '<p class="form-note" role="alert">' + esc(state.models.error) + '</p>' : '') +
       '<form id="models-config-form" class="models-config-form" data-models-form>' +
+      '<section class="panel model-config-section" data-model-presets-box>' +
+      '<div class="model-section-head"><div><h2>1 · 快速选择模型服务商预设</h2><p class="form-note">一键填入接口地址与推荐模型，不会清空您已填的独立密钥。</p></div></div>' +
+      '<div class="model-presets-row">' + (presetButtons || '<span class="form-note">连接面板后将显示可用服务商预设。</span>') + '</div>' +
+      '</section>' +
       '<section class="panel model-config-section" data-model-llm-card>' +
-      '<div class="model-section-head"><div><h2>1 · 对话大模型（课堂笔记 · 精细整理 · 导图自测 · AI 问答）</h2></div>' +
+      '<div class="model-section-head"><div><h2>2 · 对话大模型（课堂笔记 · 精细整理 · 导图自测 · AI 问答）</h2></div>' +
       '<span class="nav-status-pill ' + (data.llm_configured ? 'is-ready' : 'is-pending') + '">' + (data.llm_configured ? '✓ 已配置' : '待配置') + '</span></div>' +
       '<div class="model-field-grid">' +
-      '<div class="model-field"><label class="field-label" for="model-openai-base-url">API Base URL（默认 DeepSeek，更换服务商可手动修改）</label>' +
-      '<input id="model-openai-base-url" type="text" class="text-input" autocomplete="off" placeholder="默认已填 DeepSeek 地址，切换其他模型可手动修改" value="' + esc(draft.openai_base_url) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-openai-base-url">API Base URL（OpenAI 兼容接口）</label>' +
+      '<input id="model-openai-base-url" type="text" class="text-input" autocomplete="off" placeholder="点击上方预设自动填充服务商 /v1 地址" value="' + esc(draft.openai_base_url) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-openai-api-key">API Key</label>' +
       '<div class="model-secret-row">' +
       '<input id="model-openai-api-key" type="password" class="text-input" autocomplete="new-password" placeholder="' + esc(openaiKeyHint) + '" value="' + esc(draft.openai_api_key) + '">' +
@@ -357,9 +358,9 @@
         : "") +
       '</div></div>' +
       '<div class="model-field"><label class="field-label" for="model-notes-model">主模型（NOTES_MODEL）</label>' +
-      '<input id="model-notes-model" type="text" class="text-input" autocomplete="off" placeholder="deepseek-flash / deepseek-v4-pro / qwen-plus" value="' + esc(draft.notes_model) + '"></div>' +
+      '<input id="model-notes-model" type="text" class="text-input" autocomplete="off" placeholder="deepseek-chat / gpt-4o / qwen-plus" value="' + esc(draft.notes_model) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-refine-model">精细整理专用模型（选填，REFINE_MODEL）</label>' +
-      '<input id="model-refine-model" type="text" class="text-input" autocomplete="off" placeholder="留空则默认复用主模型（可填推理强模型如 deepseek-v4-pro）" value="' + esc(draft.refine_model) + '"></div>' +
+      '<input id="model-refine-model" type="text" class="text-input" autocomplete="off" placeholder="留空则默认复用主模型（可填推理/长文本强模型如 deepseek-reasoner）" value="' + esc(draft.refine_model) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-notes-strategy">默认笔记生成模式</label>' +
       '<select id="model-notes-strategy" class="text-input">' +
       '<option value="topics"' + (draft.notes_strategy === "topics" ? ' selected' : '') + '>按知识点模块精讲（推荐）</option>' +
@@ -372,22 +373,22 @@
       modelTestResultBanner("llm") +
       '</section>' +
       '<section class="panel model-config-section" data-model-vision-card>' +
-      '<div class="model-section-head"><div><h2>2 · 黑板板书与课件视觉识别（VLM OCR）</h2></div>' +
+      '<div class="model-section-head"><div><h2>3 · 黑板板书与课件视觉识别（VLM OCR）</h2></div>' +
       '<span class="nav-status-pill ' + (!draft.vision_enabled ? 'is-muted' : data.vision_configured ? 'is-ready' : 'is-pending') + '">' +
       (!draft.vision_enabled ? '已关闭' : data.vision_configured ? '✓ 可用' : '待配置') + '</span></div>' +
       '<label class="model-toggle-label"><input id="model-vision-enabled" type="checkbox"' + (draft.vision_enabled ? ' checked' : '') + '> <span>启用多模态视觉模型提取课堂黑板手写板书与数学公式（关闭则仅依赖语音转写 + PDF 课件文本）</span></label>' +
       '<div class="model-field-grid">' +
-      '<div class="model-field"><label class="field-label" for="model-vision-base-url">视觉模型 Base URL（默认阿里云百炼，更换可手改）</label>' +
-      '<input id="model-vision-base-url" type="text" class="text-input" autocomplete="off" placeholder="默认已填阿里云百炼地址，更换其他服务商可手动修改" value="' + esc(draft.vision_base_url) + '"></div>' +
-      '<div class="model-field"><label class="field-label" for="model-vision-api-key">视觉模型 API Key（与下方百炼 ASR 可共用）</label>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-base-url">视觉模型 Base URL（选填）</label>' +
+      '<input id="model-vision-base-url" type="text" class="text-input" autocomplete="off" placeholder="留空则复用主模型 Base URL" value="' + esc(draft.vision_base_url) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-api-key">视觉模型 API Key（选填）</label>' +
       '<div class="model-secret-row">' +
       '<input id="model-vision-api-key" type="password" class="text-input" autocomplete="new-password" placeholder="' + esc(visionKeyHint) + '" value="' + esc(draft.vision_api_key) + '">' +
       (data.vision_api_key_set && !draft.clear_vision_api_key
         ? button("清除已存 Key", "clear-model-key", { small: true, quiet: true, attrs: { "data-key-field": "vision_api_key" } })
         : "") +
       '</div></div>' +
-      '<div class="model-field"><label class="field-label" for="model-vision-model">视觉模型名称</label>' +
-      '<input id="model-vision-model" type="text" class="text-input" autocomplete="off" placeholder="默认 qwen3-vl-plus（更换其他服务商可手动修改）" value="' + esc(draft.vision_model) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-model">视觉模型名称（选填）</label>' +
+      '<input id="model-vision-model" type="text" class="text-input" autocomplete="off" placeholder="如 qwen3-vl-plus / gpt-4o-mini（留空则复用主模型）" value="' + esc(draft.vision_model) + '"></div>' +
       '</div>' +
       '<div class="model-section-actions">' +
       button(testing === "vision" ? "正在测试视觉模型…" : "测试视觉模型连接", "test-model-connection", { small: true, quiet: true, disabled: Boolean(testing || saving || !draft.vision_enabled), attrs: { "data-target": "vision" } }) +
@@ -395,12 +396,12 @@
       modelTestResultBanner("vision") +
       '</section>' +
       '<section class="panel model-config-section" data-model-asr-card>' +
-      '<div class="model-section-head"><div><h2>3 · 课堂回放语音转写（ASR）</h2></div>' +
+      '<div class="model-section-head"><div><h2>4 · 课堂回放语音转写（ASR）</h2></div>' +
       '<span class="nav-status-pill ' + (data.asr_configured ? 'is-ready' : 'is-pending') + '">' + (data.asr_configured ? '✓ 已配置' : '待配置') + '</span></div>' +
       '<div class="model-asr-tabs" role="tablist" aria-label="语音转写后端">' +
+      button("OpenAI 兼容接口", "select-asr-backend", { small: true, primary: backend === "openai", quiet: backend !== "openai", attrs: { "data-backend": "openai" } }) +
       button("阿里云百炼（推荐中文）", "select-asr-backend", { small: true, primary: backend === "dashscope", quiet: backend !== "dashscope", attrs: { "data-backend": "dashscope" } }) +
       button("本机 Faster-Whisper", "select-asr-backend", { small: true, primary: backend === "local", quiet: backend !== "local", attrs: { "data-backend": "local" } }) +
-      button("OpenAI 兼容接口", "select-asr-backend", { small: true, primary: backend === "openai", quiet: backend !== "openai", attrs: { "data-backend": "openai" } }) +
       '</div>' +
       asrBackendPanel +
       '<div class="model-section-actions">' +
@@ -410,7 +411,7 @@
       '</section>' +
       '<div class="model-save-bar">' +
       button(saving ? "正在写入 .env…" : "保存模型配置并应用", "save-model-settings", { primary: true, disabled: Boolean(saving) }) +
-      '<span class="form-note">密钥以明文保存。留空会保留原值，删除时请先点「清除已存 Key」再保存。</span>' +
+      '<span class="form-note">保存后立即写入本机 <code>.env</code> 文件并热更新运行实例，无需重启服务。</span>' +
       '</div>' +
       '</form>';
   }
@@ -420,215 +421,38 @@
     return course.read_only_message || '这门课是上次缓存的本地目录；点击上方「更新课程目录」重新连接教学网。';
   }
 
-  function desktopUpdateBanner() {
-    var du = state.desktopUpdate;
-    if (!du || !du.available || !du.latest_version) return "";
-    var dl = du.download || { state: "idle" };
-    var activeDownload = dl.state === "downloading" || dl.state === "verifying" || dl.state === "ready" || dl.state === "failed";
-    if (!activeDownload && state.desktopUpdateDismissedVersion === du.latest_version) return "";
-
-    var headline = "发现新版本 v" + du.latest_version + "（当前 v" + (du.current_version || "") + "）";
-    var bodyHtml = "";
-    var actionsHtml = "";
-
-    if (dl.state === "downloading" || dl.state === "verifying") {
-      var pct = Math.max(0, Math.min(100, Math.round(Number(dl.percent) || 0)));
-      var detail = dl.state === "verifying"
-        ? "正在校验 SHA-256 完整性…"
-        : (dl.total_bytes
-          ? "正在下载 " + (dl.asset_name || "新版安装包") + " · " + pct + "%（" + formatTransfer(dl.downloaded_bytes) + " / " + formatTransfer(dl.total_bytes) + "）"
-          : "正在下载新版安装包… " + formatTransfer(dl.downloaded_bytes));
-      bodyHtml =
-        '<div class="desktop-update-progress">' +
-        '<progress class="recording-progress-bar" aria-label="下载更新进度" value="' + pct + '" max="100"></progress>' +
-        '<span>' + esc(detail) + '</span>' +
-        '</div>';
-      actionsHtml = button("前往发布页", "desktop-update-open-release", { small: true, quiet: true });
-    } else if (dl.state === "ready") {
-      var verifyText = dl.verified ? "（SHA-256 校验通过）" : "";
-      bodyHtml =
-        '<p class="desktop-update-desc is-ready">✓ 安装包已下载并自动打开' + esc(verifyText) +
-        '：请将弹出窗口中的 <strong>Coton</strong> 拖入「应用程序」替换旧版，重新打开即可完成更新（课程、笔记与配置会完整保留）。</p>';
-      actionsHtml =
-        button("重新打开安装包", "desktop-update-open-dmg", { small: true, primary: true }) +
-        button("前往发布页", "desktop-update-open-release", { small: true, quiet: true }) +
-        button("收起提示", "desktop-update-dismiss", { small: true, quiet: true, attrs: { "data-version": du.latest_version } });
-    } else {
-      var notesLine = du.release_notes ? du.release_notes + " · " : "";
-      bodyHtml =
-        '<p class="desktop-update-desc">' +
-        esc(notesLine + "更新不会影响你的课程、笔记、模型配置与账号数据。") +
-        '</p>' +
-        (dl.state === "failed" && dl.error
-          ? '<p class="desktop-update-error" role="alert">' + esc(dl.error) + '</p>'
-          : "");
-      actionsHtml =
-        (du.can_download_dmg
-          ? button(dl.state === "failed" ? "重试一键下载" : "一键下载并打开安装包", "desktop-update-download", { small: true, primary: true })
-          : button("前往下载新版", "desktop-update-open-release", { small: true, primary: true })) +
-        (du.can_download_dmg ? button("前往发布页", "desktop-update-open-release", { small: true, quiet: true }) : "") +
-        button("暂不提示", "desktop-update-dismiss", { small: true, quiet: true, attrs: { "data-version": du.latest_version } });
-    }
-
-    return (
-      '<section class="desktop-update-banner" data-block="desktop-update" role="status" aria-live="polite">' +
-      '<div class="desktop-update-head">' +
-      '<span class="desktop-update-badge">有可用更新</span>' +
-      '<strong>' + esc(headline) + '</strong>' +
-      '</div>' +
-      bodyHtml +
-      '<div class="desktop-update-actions">' + actionsHtml + '</div>' +
-      '</section>'
-    );
-  }
-
   function updateCard() {
     var copy = COPY.update;
-    var du = state.desktopUpdate;
     var u = state.update;
-    var currentVersion = (du && du.current_version) || (u && (u.current_version || u.version)) || "";
-    if (!currentVersion) return "";
-
-    if (du && du.repo) {
-      var dl = du.download || { state: "idle" };
-      var statusText = state.desktopUpdateChecking
-        ? "正在检查更新…"
-        : du.available && du.latest_version
-          ? (dl.state === "downloading"
-            ? "正在下载 v" + du.latest_version + " (" + Math.round(Number(dl.percent) || 0) + "%)"
-            : dl.state === "verifying"
-              ? "正在校验安装包…"
-              : dl.state === "ready"
-                ? "v" + du.latest_version + " 安装包已就绪"
-                : "发现新版本 v" + du.latest_version)
-          : du.status === "unavailable"
-            ? "离线或暂无法连接 GitHub"
-            : copy.up_to_date;
-      var cardAction = du.available && du.latest_version
-        ? (dl.state === "ready"
-          ? button("打开安装包", "desktop-update-open-dmg", { small: true, primary: true })
-          : dl.state === "downloading" || dl.state === "verifying"
-            ? ""
-            : du.can_download_dmg
-              ? button("一键更新", "desktop-update-download", { small: true, primary: true })
-              : button("前往更新", "desktop-update-open-release", { small: true, primary: true }))
-        : button(state.desktopUpdateChecking ? "检查中…" : "检查更新", "desktop-update-check", {
-            small: true,
-            quiet: true,
-            disabled: Boolean(state.desktopUpdateChecking)
-          });
+    if (!u || !u.current_version) return "";
+    if (!u.supported) {
       return (
-        '<div class="update-card' + (du.available ? " is-available" : "") + '" data-block="update">' +
-        '<div class="update-card-row"><div class="account-name">' +
-        esc(template(copy.version, { version: currentVersion })) +
-        '</div>' + cardAction + '</div>' +
-        '<p class="update-card-status">' + esc(statusText) + '</p>' +
-        '</div>'
-      );
-    }
-
-    var legacyStatus = u && u.status;
-    var legacyAvailable = u && (u.available_version || u.latest_version);
-    if (!legacyStatus || legacyStatus === "desktop_managed" || legacyStatus === "unavailable") {
-      return (
-        '<div class="update-card" data-block="update"><div class="account-name">' +
-        esc(template(copy.version, { version: currentVersion })) +
-        '</div><p class="update-card-status">' +
+        '<div class="update-card"><div class="account-name">' +
+        esc(template(copy.version, { version: u.current_version })) +
+        '</div><p>' +
         esc(copy.desktop_managed) +
         "</p></div>"
       );
     }
-    var isAvailable = legacyStatus === "available" || legacyStatus === "requested" || legacyStatus === "deferred";
-    var status = isAvailable && legacyAvailable
-      ? template(copy.available, { version: legacyAvailable })
+    var status = u.available
+      ? template(copy.available, { version: u.latest_version })
       : copy.up_to_date;
-    var action = isAvailable && legacyAvailable
-      ? button(legacyStatus === "requested" ? copy.requested : legacyStatus === "deferred" ? copy.retry : copy.action, "request-update", {
+    var action = u.available
+      ? button(u.requested ? copy.requested : u.deferred ? copy.retry : copy.action, "update", {
           small: true,
-          disabled: legacyStatus === "requested",
-          attrs: { "data-version": legacyAvailable }
+          disabled: u.requested,
+          attrs: { "data-version": u.latest_version }
         })
       : "";
     return (
-      '<div class="update-card" data-block="update"><div class="account-name">' +
-      esc(template(copy.version, { version: currentVersion })) +
-      '</div><p class="update-card-status">' +
+      '<div class="update-card"><div class="account-name">' +
+      esc(template(copy.version, { version: u.current_version })) +
+      "</div><p>" +
       esc(status) +
       "</p>" +
       action +
       "</div>"
     );
-  }
-
-  function startDesktopUpdateDownload() {
-    writeDismissedUpdateVersion("");
-    return requestJson("/api/update/desktop/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}"
-    }).then(function (result) {
-      if (!result.ok) {
-        var err = (result.body && result.body.detail) || "启动下载失败，请前往发布页手动下载。";
-        showToast(err);
-        return;
-      }
-      if (result.body) {
-        state.desktopUpdate = result.body;
-        render();
-        scheduleDesktopUpdatePoll();
-      }
-      showToast("正在后台下载新版安装包，完成后将自动打开。");
-    });
-  }
-
-  function openDesktopReleasePage() {
-    return requestJson("/api/update/desktop/open-release", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}"
-    }).then(function (result) {
-      if (!result.ok) {
-        showToast((result.body && result.body.detail) || "无法打开浏览器，请手动访问 GitHub Releases。");
-        return;
-      }
-      showToast("已在浏览器中打开发布页。");
-    });
-  }
-
-  function openDesktopDownloadedDmg() {
-    return requestJson("/api/update/desktop/open-dmg", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}"
-    }).then(function (result) {
-      if (!result.ok) {
-        showToast((result.body && result.body.detail) || "未找到安装包，请重新下载。");
-        return;
-      }
-      showToast("已打开新版安装包，请将 Coton 拖入「应用程序」替换旧版。");
-    });
-  }
-
-  function checkDesktopUpdateManual() {
-    if (state.desktopUpdateChecking) return Promise.resolve();
-    return loadDesktopUpdate(true).then(function (du) {
-      if (du && du.available && du.latest_version) {
-        writeDismissedUpdateVersion("");
-        render();
-        showToast("发现新版本 v" + du.latest_version + "，可点击「一键更新」下载。");
-      } else if (du && du.status === "up_to_date") {
-        render();
-        showToast("当前已是最新版本 v" + du.current_version + "。");
-      } else {
-        render();
-        showToast("暂无法连接到 GitHub 检查更新，请检查网络或代理后重试。");
-      }
-    });
-  }
-
-  function dismissDesktopUpdate(version) {
-    if (version) writeDismissedUpdateVersion(version);
-    render();
   }
 
   function requestUpdate(version) {
@@ -639,7 +463,8 @@
     }).then(function (result) {
       if (!result.ok) return showToast(COPY.update.request_failed);
       var status = result.body && result.body.status;
-      if (state.update) state.update.status = status;
+      state.update.requested = status === "requested";
+      state.update.deferred = status === "deferred";
       render();
       showToast(status === "deferred" ? COPY.update.deferred : COPY.update.requested);
     });
@@ -663,7 +488,7 @@
     var campusPill = !state.campus.configured
       ? '<span class="nav-status-pill">未连接</span>'
       : state.campus.sessionExpired
-        ? '<span class="nav-status-pill is-expired" title="教学网登录会话已过期，请重新扫码或登录">已过期</span>'
+        ? '<span class="nav-status-pill is-pending" title="教学网登录状态已过期，点击重新扫码">已过期</span>'
         : '<span class="nav-status-pill is-connected">已连接</span>';
     return (
       '<div class="app-shell"><aside class="sidebar" aria-label="' +
@@ -708,7 +533,6 @@
       activeModelSummaryCard("mobile") + updateCard() + supportCard() +
       '</div></details></header>' +
       '<main class="main"><div class="main-inner">' +
-      desktopUpdateBanner() +
       content +
       "</div></main></div>"
     );
@@ -858,6 +682,12 @@
     var total = Math.max(0, Number(task.progress_total) || 0);
     var remaining = Math.max(0, Number(task.progress_remaining) || (total ? total - done : 0));
     var isNoteUnit = isNoteProgressUnit(task.progress_unit);
+    var isRefineUnit = task.progress_unit === "refine_note" || task.progress_unit === "refine_only";
+    var overallPercent = (task.kind === "process" || task.kind === "refine") &&
+      typeof task.progress_percent === "number" && task.progress_percent > 0;
+    var percent = overallPercent
+      ? (task.state === "done" ? 100 : Math.max(1, Math.min(99, Math.round(task.progress_percent))))
+      : (total ? Math.min(100, Math.round(done / total * 100)) : 0);
     var detail = task.progress_unit === "bytes"
       ? (total ? formatTransfer(done) + " / " + formatTransfer(total) : formatTransfer(task.bytes_done))
       : task.progress_unit === "segments" ? done + " / " + total + " 段录像"
@@ -865,11 +695,12 @@
         (total ? " / " + formatAudioPosition(total) : "") + " 音频"
       : task.progress_unit === "audio_parts" ? done + " / " + total + " 段音频"
       : task.progress_unit === "整合笔记" ? "正在整合课堂笔记"
+      : isRefineUnit ? (String(task.stage || "").indexOf("正在") === 0 ? task.stage : "正在" + (task.stage || "精细整理"))
       : isNoteUnit ? "已完成 " + done + " / " + total + " 个知识点"
       : task.progress_unit === "courses" ? "已完成 " + done + " / " + total + " 门课程"
       : task.progress_unit === "items" ? "已完成 " + done + " / " + total + " 项"
       : task.progress_unit === "remux" ? "正在合成录像文件" : "请稍候";
-    if (total && task.progress_unit !== "remux") {
+    if (total && task.progress_unit !== "remux" && !isRefineUnit) {
       detail += " · 剩余 " + taskRemainingText(task, remaining) + " " + taskUnitName(task);
     }
     if (task.progress_unit === "audio_extract" && Number(task.bytes_done) > 0) {
@@ -882,20 +713,11 @@
     if (task.speed_bps && (task.progress_unit === "bytes" || task.progress_unit === "segments" || task.progress_unit === "audio_extract")) {
       detail += " · " + formatTransfer(task.speed_bps) + "/秒";
     }
-    // Keep the lecture bar determinate even while switching between stages.
-    if (task.kind === "process" || task.kind === "refine") {
-      var overall = task.state === "done" ? 100 :
-        Math.max(0, Math.min(99, Math.round(Number(task.progress_percent) || 0)));
-      var showDetail = task.progress_unit === "audio_extract" || task.progress_unit === "audio_parts";
-      var summary = "总进度 " + overall + "%" + (showDetail ? " · " + detail : "");
-      return '<div class="recording-progress"><progress class="recording-progress-bar" aria-label="总进度" ' +
-        'value="' + overall + '" max="100"></progress><span>' + esc(summary) + '</span></div>';
-    }
-    var percent = total ? Math.min(100, Math.round(done / total * 100)) : 0;
     if (task.current_item) detail += " · " + task.current_item;
     return '<div class="recording-progress"><progress class="recording-progress-bar" aria-label="' + esc(campusReadError(task.stage)) + '进度" ' +
-      (total ? 'value="' + esc(done) + '" max="' + esc(total) + '"' : '') + '></progress>' +
-      '<span>' + esc(total ? percent + "% · " + detail : detail) + '</span></div>';
+      (overallPercent ? 'value="' + esc(percent) + '" max="100"'
+        : total ? 'value="' + esc(done) + '" max="' + esc(total) + '"' : '') + '></progress>' +
+      '<span>' + esc((overallPercent || total) ? percent + "% · " + detail : detail) + '</span></div>';
   }
 
   function slideVerifyPromptBanner() {
@@ -947,7 +769,8 @@
       task.progress_unit === "audio_parts" ? "音频流式转写" : (task.stage || "转写并生成笔记");
     var stepPrefix = task.stage_total
       ? "第 " + Math.max(1, Number(task.stage_index) || 1) + "/" + task.stage_total + " 步 · " : "";
-    var message = task.state === "running" ? stepPrefix + "正在" + activeStage.replace(/^正在/, "").replace(/…+$/, "") + "…" :
+    var runningLabel = (String(activeStage).indexOf("正在") === 0 ? String(activeStage) : ("正在" + activeStage)).replace(/(?:…|\.{3})+$/, "");
+    var message = task.state === "running" ? stepPrefix + runningLabel + "…" :
       task.state === "done" || task.state === "partial" || task.state === "cancelled" ? task.stage : task.error || "处理未完成，请稍后重试。";
     if ((task.kind === "sync" || task.kind === "summary") && task.state === "done" && Number(task.summary_created) === 0 && Number(task.summary_existing) > 0)
       message = (task.kind === "sync" ? "课程目录更新完成；" : "") + "复用已有课程总结 " + task.summary_existing + " 页，本轮未生成新总结。";

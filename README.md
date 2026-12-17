@@ -3,23 +3,21 @@
 **把北大教学网的课堂回放整理成带板书截图的复习讲义。** 在本机同步课程、课件、作业和通知，选一讲生成文字笔记与精细讲义，核对后导出 PDF。只想查课程和下载课件，也可以先不配置 AI。
 
 本仓库提供 **macOS 桌面版** 与 **Windows 便携绿色版 / 源码版**。Coton 是基于 [PKU-All-in-One](https://github.com/Suiseiseki-2016/PKU-All-in-One) 独立维护的社区项目，与北京大学及上游项目均无官方隶属关系。
-前往 [**Releases 下载页**](https://github.com/Vic-xu233/Coton-PKU/releases)（或直达 [**最新版本**](https://github.com/Vic-xu233/Coton-PKU/releases/latest)）.
+
+> [!IMPORTANT]
+> **登录或填写 API Key 前请先了解保存方式。** 为了下次打开时免于重填，Coton 会把登录凭据和你保存的密钥以**明文**写入本机 `.env` 文件。应用会尝试限制文件权限，未使用 macOS 钥匙串或 Windows 凭据管理器。建议在个人电脑上使用「北京大学」App 扫码，扫码也会保存可用于登录的 Cookie。请勿分享配置目录或解压目录。[查看保存位置、风险和清除方法](#隐私与凭据)
 
 ## 导出讲义效果预览
 
 以下均为 Coton 根据课堂回放自动生成的精编考点讲义 PDF 实拍样例（支持考点速览、对比表格、自动流程图解与数学公式排版）：
 
 <p align="center">
-  <img src="docs/images/showcase-01-overview.png" alt="考点速览与对比表格" width="46%" align="top" />
-  &nbsp;&nbsp;
-  <img src="docs/images/4.png" alt="考点" width="46%" align="top" />
+  <img src="docs/images/showcase-01-overview.png" alt="精编考点讲义首屏：核心考点速览、对比表格与直觉卡片" width="88%" />
 </p>
 
-<p align="center">
-  <img src="docs/images/showcase-02-flowchart.png" alt="知识流程与结构图解" width="46%" align="top" />
-  &nbsp;&nbsp;
-  <img src="docs/images/3.png" alt="公式渲染、结构图解与易错提醒" width="46%" align="top" />
-</p>
+| 自动提炼知识流程与分支决策图 | 理工科公式渲染、结构图解与易错提醒 |
+| :---: | :---: |
+| ![知识流程与结构图解](docs/images/showcase-02-flowchart.png) | ![公式渲染与易错卡片](docs/images/showcase-03-formula.png) |
 
 ## 下载与安装
 
@@ -27,13 +25,13 @@
 
 ### macOS（macOS 13 Ventura 及更新版本）
 
-安装 DMG 版无需单独安装 Python、Node.js 或开发工具。
+在 Mac 左上角选择 **苹果菜单 → 关于本机**，根据「芯片」或「处理器」下载对应的安装包。安装 DMG 版无需单独安装 Python、Node.js 或开发工具。
 
 | 关于本机显示 | 选择的安装包 |
 | --- | --- |
 | Apple M 系列芯片 | `Coton-版本号-Apple-Silicon.dmg` |
 
-1. 从本仓库下载对应的 `.dmg`。
+1. 从本仓库下载对应的 `.dmg`。若发布页附有 `SHA256SUMS.txt`，可按下方说明核对文件。
 2. 双击打开磁盘映像，把 **Coton** 拖进「应用程序」，然后推出磁盘映像。
 3. 从「应用程序」打开 **Coton**，在弹出的窗口里操作。
 
@@ -44,30 +42,23 @@
 | 绝大多数用户（推荐） | `Coton-win64-portable.zip` | 内置独立精简 Python 3.11 与核心依赖，无需单独安装 Python；数据和缓存保存在解压目录，不占用 C 盘 |
 | 已有 Python / 轻量下载 | `Coton-source.zip` | 体积约 5.5 MB；首次双击会弹出一次初始化向导（自选官方源或国内镜像，自动创建隔离的 `.coton-venv`），第二次起与便携版一致 |
 
-1. 从本仓库release下载对应的 `.zip`。
+1. 从本仓库下载对应的 `.zip`。若发布页附有 `SHA256SUMS.txt`，可按下方说明核对文件。
 2. 解压到非系统受限目录（建议放在 D 盘，如 `D:\Coton`，支持中文路径）。
 3. 双击 **`一键启动_Coton.vbs`**，无黑框直接打开浏览器工作台。使用完毕后直接关闭网页，5 秒后后台自动退出；若有转写或笔记任务运行中，后台会自动延后退出，不会中途打断任务。
-4. 后续发布新版本时，左侧边栏提示；在你主动点击「下次启动时更新」后，下一次启动才会拉取轻量的 `Coton-source.zip` 仅覆盖代码，保留 `.env`、`data/` 与已安装环境。
-
-**系统安全拦截说明**：
-- **macOS**：当前默认构建使用临时签名，未做 Apple 公证。若系统提示「无法验证开发者」，先核实来源，确认信任这个版本后再参考 [Apple 的打开说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。如果校验值不符、系统提示应用已损坏或包含恶意软件，请停止安装并反馈。请保留系统安全保护。
-- **Windows**：未签名的开源 `.vbs` 启动脚本首次双击时，Windows SmartScreen 可能会弹出一次提示。确认来源与校验值无误后，点「更多信息 → 仍要运行」即可。如果校验值不符，请停止运行并反馈。
-
->**api配置说明**：
->打开后，程序以浏览器网页形式显示，建议扫码登录教学网，在deepseek和阿里百炼大模型控制台注册API-KEY，需充值，建议5-10元，输入配置AI后，即可开始转写。预计生成费用约0.7元RMB/节2小时课。
+4. 后续发布新版本时，左侧边栏仅作提示、不会静默更新；在你主动点击「下次启动时更新」后，下一次启动才会拉取轻量的 `Coton-source.zip` 仅覆盖代码，保留 `.env`、`data/` 与已安装环境。
 
 <details>
-<summary>如何校验下载文件？</summary>
+<summary>如何校验下载文件？如果系统拦截了应用怎么办？</summary>
 
 **校验 SHA-256**（校验值用于检查文件是否一致，不能代替开发者身份验证）：
 - **macOS**：在「终端」输入 `shasum -a 256`，再输入一个空格，把下载的 DMG 拖入窗口，按回车，将输出的第一串字符与发布页 `SHA256SUMS.txt` 中同名文件的哈希逐字比对。
 - **Windows**：在 PowerShell 中运行 `Get-FileHash .\Coton-win64-portable.zip -Algorithm SHA256`（或替换为 `Coton-source.zip`），将输出哈希与 `SHA256SUMS.txt` 中对应行逐字比对（不区分大小写）。
 
+**系统安全拦截说明**：
+- **macOS**：当前默认构建使用临时签名，未做 Apple 公证。若系统提示「无法验证开发者」，先核实来源和校验值，确认信任这个版本后再参考 [Apple 的打开说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。如果校验值不符、系统提示应用已损坏或包含恶意软件，请停止安装并反馈。请保留系统安全保护。
+- **Windows**：未签名的开源 `.vbs` 启动脚本首次双击时，Windows SmartScreen 可能会弹出一次提示。确认来源与校验值无误后，点「更多信息 → 仍要运行」即可。如果校验值不符，请停止运行并反馈。
 
 </details>
-
-> [!IMPORTANT]
-> **登录或填写 API Key 前请先了解保存方式。** 为了下次打开时免于重填，Coton 会把登录凭据和你保存的密钥以**明文**写入本机 `.env` 文件。应用会尝试限制文件权限，未使用 macOS 钥匙串或 Windows 凭据管理器。建议在个人电脑上使用「北京大学」App 扫码，扫码也会保存可用于登录的 Cookie。请勿分享配置目录或解压目录。[查看保存位置、风险和清除方法](#隐私与凭据)
 
 ## 第一次整理一讲课
 

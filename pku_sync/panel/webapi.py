@@ -270,11 +270,6 @@ def create_app(
         update_service = UpdateService.from_settings(settings)
     app.state.update_service = update_service
 
-    from ..autoupdate import DesktopReleaseUpdater
-
-    desktop_updater = DesktopReleaseUpdater()
-    app.state.desktop_updater = desktop_updater
-
     from .connection_api import add_connection_routes
     from .student_ui import add_student_ui_routes
     from .external_navigation import add_external_navigation_routes
@@ -354,31 +349,6 @@ def create_app(
             raise HTTPException(status_code=400, detail="invalid update request") from exc
         return update_service.panel_state()
 
-    @app.get("/api/update/desktop")
-    def desktop_update_status(refresh: bool = False) -> dict:
-        return desktop_updater.status(refresh=refresh)
-
-    @app.post("/api/update/desktop/download")
-    def desktop_update_download() -> dict:
-        try:
-            return desktop_updater.start_download_and_open()
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/update/desktop/open-release")
-    def desktop_update_open_release() -> dict:
-        opened = desktop_updater.open_release_page(opener=notion_opener)
-        if not opened:
-            raise HTTPException(status_code=502, detail="无法打开系统浏览器，请手动访问 GitHub Releases 页面。")
-        return {"opened": True}
-
-    @app.post("/api/update/desktop/open-dmg")
-    def desktop_update_open_dmg() -> dict:
-        opened = desktop_updater.open_downloaded_dmg()
-        if not opened:
-            raise HTTPException(status_code=404, detail="未找到已下载的安装包，请重新下载。")
-        return {"opened": True}
-
     @app.get("/api/settings/models")
     def get_model_settings() -> dict:
         with recording_manager._lock:
@@ -443,7 +413,7 @@ def create_app(
         from ..local_asr_installer import start_local_asr_uninstall
 
         try:
-            return start_local_asr_uninstall(remove_models=remove_models)
+            return start_local_asr_uninstall(remove_models=remove_models, settings=settings)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
 

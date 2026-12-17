@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     _incremental_sync: bool = PrivateAttr(default=False)
     _shared_campus_session: dict | None = PrivateAttr(default=None)
     _course_deltas: dict | None = PrivateAttr(default=None)
+    _base_data_dir: Path | None = PrivateAttr(default=None)
 
     model_config = SettingsConfigDict(
         env_file=(".env", str(Path(__file__).resolve().parent.parent / ".env")),
@@ -33,6 +34,14 @@ class Settings(BaseSettings):
             self.pku_password = "__cookie_auth__"
             if not self.pku_username.strip():
                 self.pku_username = "cookie-session"
+        from .storage_paths import resolve_account_data_dir, unwrap_base_data_root
+
+        raw_dir = Path(self.data_dir)
+        base_root = unwrap_base_data_root(raw_dir)
+        self._base_data_dir = base_root
+        uname = self.pku_username.strip()
+        if uname:
+            self.data_dir = resolve_account_data_dir(base_root, uname, migrate_legacy=True)
 
     data_dir: Path = Path("data")
 
@@ -94,6 +103,7 @@ class Settings(BaseSettings):
     delete_video_after_processing: bool = True
     save_recordings_locally: bool = False
     recordings_download_dir: str = ""
+    prune_redundant_keyframes: bool = True
 
     @property
     def allowlist(self) -> set[str]:

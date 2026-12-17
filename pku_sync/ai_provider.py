@@ -212,11 +212,6 @@ def resolve_vision_config(settings: object) -> tuple[bool, str, str, str]:
 
 def local_asr_available() -> bool:
     """Return True when ``faster_whisper`` is importable in the current environment."""
-    from . import mac_whisper
-
-    base = mac_whisper.root()
-    if base is not None:
-        return mac_whisper.installed(base)
     return importlib.util.find_spec("faster_whisper") is not None
 
 

@@ -266,11 +266,6 @@ def get_whisper_model(
     cpu_threads: int = 0,
 ):
     """Return a cached Faster-Whisper model, supporting safe hot-switching between CUDA and CPU."""
-    from . import mac_whisper
-
-    base = mac_whisper.root()
-    if base is not None and not mac_whisper.installed(base):
-        raise RuntimeError("请先在模型配置中安装 Coton 的本地 Whisper 组件。")
     try:
         from faster_whisper import WhisperModel
     except ImportError as exc:
@@ -307,21 +302,25 @@ def get_whisper_model(
             if other_key[1] != "cuda":
                 _CACHED_MODELS.pop(other_key, None)
 
+        from .storage_paths import configure_portable_storage, whisper_cache_dir
+
+        configure_portable_storage()
+        download_root = str(whisper_cache_dir())
         kwargs: dict[str, Any] = {
             "device": device,
             "compute_type": compute_type,
+            "download_root": download_root,
         }
         if device == "cpu" and cpu_threads > 0:
             kwargs["cpu_threads"] = cpu_threads
         logger.info(
-            "loading faster-whisper model=%s device=%s compute_type=%s cpu_threads=%s",
+            "loading faster-whisper model=%s device=%s compute_type=%s cpu_threads=%s cache=%s",
             model_name,
             device,
             compute_type,
             cpu_threads,
+            download_root,
         )
-        if base is not None:
-            kwargs["download_root"] = str(base / "models/hub")
         model = WhisperModel(model_name, **kwargs)
         _CACHED_MODELS[key] = model
         return model
@@ -384,15 +383,6 @@ def transcribe_with_faster_whisper(
     to_simplified_fn,
 ) -> dict[str, Any]:
     """Transcribe an audio/video file using the modular GPU/CPU Faster-Whisper runtime."""
-    from . import mac_whisper
-
-    if mac_whisper.root() is not None:
-        with mac_whisper.exclusive():
-            return _transcribe_file(audio_path, settings, to_simplified_fn)
-    return _transcribe_file(audio_path, settings, to_simplified_fn)
-
-
-def _transcribe_file(audio_path, settings, to_simplified_fn):
     cfg = resolve_whisper_runtime(settings)
     try:
         return _run_transcribe_once(

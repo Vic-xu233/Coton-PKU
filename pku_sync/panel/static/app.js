@@ -81,9 +81,6 @@
     },
     batchOrganize: null,
     update: null,
-    desktopUpdate: null,
-    desktopUpdateChecking: false,
-    desktopUpdateDismissedVersion: "",
     connection: {
       state: "disconnected",
       connected: false,
@@ -282,77 +279,10 @@
     }
   }
 
-  var desktopUpdatePollTimer = null;
-
-  function readDismissedUpdateVersion() {
-    try {
-      return window.localStorage ? (window.localStorage.getItem("coton.dismissedUpdateVersion") || "") : "";
-    } catch (_e) {
-      return "";
-    }
-  }
-
-  function writeDismissedUpdateVersion(version) {
-    state.desktopUpdateDismissedVersion = version || "";
-    try {
-      if (window.localStorage) {
-        if (version) window.localStorage.setItem("coton.dismissedUpdateVersion", version);
-        else window.localStorage.removeItem("coton.dismissedUpdateVersion");
-      }
-    } catch (_e) {
-      // ignore storage errors
-    }
-  }
-
-  function scheduleDesktopUpdatePoll() {
-    if (desktopUpdatePollTimer) {
-      clearTimeout(desktopUpdatePollTimer);
-      desktopUpdatePollTimer = null;
-    }
-    var du = state.desktopUpdate;
-    var dl = du && du.download;
-    if (!dl || (dl.state !== "downloading" && dl.state !== "verifying")) return;
-    desktopUpdatePollTimer = setTimeout(function () {
-      desktopUpdatePollTimer = null;
-      requestJson("/api/update/desktop").then(function (result) {
-        if (result.ok && result.body) {
-          state.desktopUpdate = result.body;
-          render();
-          scheduleDesktopUpdatePoll();
-        }
-      }).catch(function () {});
-    }, 650);
-  }
-
-  function loadDesktopUpdate(force) {
-    state.desktopUpdateDismissedVersion = readDismissedUpdateVersion();
-    var path = force ? "/api/update/desktop?refresh=1" : "/api/update/desktop";
-    if (force) {
-      state.desktopUpdateChecking = true;
-      render();
-    }
-    return requestJson(path).then(function (result) {
-      state.desktopUpdateChecking = false;
-      if (result.ok && result.body) {
-        state.desktopUpdate = result.body;
-        scheduleDesktopUpdatePoll();
-      }
-      return state.desktopUpdate;
-    }).catch(function () {
-      state.desktopUpdateChecking = false;
-      return null;
-    });
-  }
-
   function loadUpdate() {
-    return Promise.all([
-      requestJson("/api/update").then(function (result) {
-        state.update = result.ok && result.body ? result.body : null;
-      }).catch(function () {
-        state.update = null;
-      }),
-      loadDesktopUpdate(false)
-    ]);
+    return requestJson("/api/update").then(function (result) {
+      state.update = result.ok && result.body ? result.body : null;
+    });
   }
 
   function loadConnection() {
@@ -437,16 +367,12 @@
       );
       var didFullRender = false;
       // Terminal feedback must be visible before ancillary cache/quota reads.
-      if (batchNeedsRender || backgroundNeedsRender || promptChanged || previous.state !== foreground.state) {
+      if (promptChanged || batchNeedsRender || backgroundNeedsRender || previous.state !== foreground.state) {
         render();
         didFullRender = true;
       }
       if (previous.state === "running" && foreground.state === "failed") {
         var fgErr = campusReadError(foreground.error || "");
-        if (/已过期|失效|重新扫码|登录被拒绝|cookie/i.test(fgErr)) {
-          state.campus.sessionExpired = true;
-          state.campus.sessionStatus = "expired";
-        }
         showToast(fgErr || "整理未完成，请查看错误详情。");
       }
       if (previousBatch.state === "running" && (state.recordings.batch.state === "failed" || state.recordings.batch.state === "partial")) {
@@ -474,17 +400,32 @@
               if (readingPreviews[sumKey] && readingPreviews[sumKey].open) {
                 openStudyPreview("", true, true);
               }
+              var activeLid = state.campus.lessonId || (foreground && foreground.recording_id) || "";
+              var lecKey = activeLid ? (state.campus.courseId + ":" + activeLid) : "";
+              if (lecKey && readingPreviews[lecKey] && readingPreviews[lecKey].open) {
+                openStudyPreview(activeLid, true, true);
+              }
             });
           }
           render();
         });
+      }
+      var taskErr = String((result.body && result.body.error) || "");
+      var bgErr = String((result.body && result.body.background && result.body.background.error) || "");
+      if ((taskErr + " " + bgErr).indexOf("登录状态已过期") >= 0 && !state.campus.sessionExpired) {
+        state.campus.sessionExpired = true;
+        state.campus.sessionStatus = "expired";
+        didFullRender = true;
+        render();
       }
       if (!didFullRender && (
           previous.stage !== result.body.stage || previous.state !== result.body.state ||
           previous.stage_index !== result.body.stage_index || previous.current_item !== result.body.current_item ||
           previous.progress_done !== result.body.progress_done || previous.progress_total !== result.body.progress_total ||
           previous.progress_percent !== result.body.progress_percent ||
-          previous.progress_unit !== result.body.progress_unit || previous.bytes_done !== result.body.bytes_done)) {
+          previous.progress_unit !== result.body.progress_unit ||
+          previous.bytes_done !== result.body.bytes_done ||
+          previous.speed_bps !== result.body.speed_bps)) {
         if (previous.state !== "running" || result.body.state !== "running" || !refreshRunningTaskStatus()) render();
       }
     }).catch(function () {}).finally(function () {
@@ -654,6 +595,79 @@
     });
   }
 
+  function printVectorNotePdf(previewKey) {
+    var preview = readingPreviews[previewKey];
+    if (!preview || !preview.markdown) return;
+    var readerEl = Array.from(document.querySelectorAll('.lecture-note-reader[data-reader-key]')).find(function (el) {
+      return el.dataset.readerKey === previewKey;
+    });
+    if (!readerEl) {
+      showToast("请先展开笔记后再打印导出。");
+      return;
+    }
+    var courseTitle = ((state.campus.course && state.campus.course.title) || "课程").replace(/\([^()]*\)$/, "").trim();
+    var isRefinedExport = Boolean(preview.lecture && preview.noteMode === 'refined' && preview.refinedMarkdown);
+    var docTitle = "课程总结";
+    if (preview.lecture) {
+      var recordingId = String(previewKey || "").split(":").slice(1).join(":");
+      var lesson = ((state.campus.course && state.campus.course.lessons) || []).find(function (item) {
+        return item.id === recordingId;
+      });
+      var datePart = (lesson && lesson.date) ? (lesson.date + " ") : "";
+      docTitle = (datePart + ((lesson && lesson.title) || "课堂笔记")).trim() + (isRefinedExport ? "-精编考点讲义" : "");
+    }
+    var cleanTitle = (courseTitle + "-" + docTitle).replace(/[/\\:*?"<>|\r\n]+/g, "-");
+
+    var prevTitle = document.title;
+    var rowEl = readerEl.closest('.recording-row');
+    document.querySelectorAll('[data-print-target="true"]').forEach(function (el) { el.removeAttribute('data-print-target'); });
+    document.querySelectorAll('[data-print-ancestor="true"]').forEach(function (el) { el.removeAttribute('data-print-ancestor'); });
+    readerEl.setAttribute('data-print-target', 'true');
+    if (rowEl) rowEl.setAttribute('data-print-ancestor', 'true');
+    document.body.classList.add('is-printing-note');
+    document.title = cleanTitle;
+
+    var cleaned = false;
+    function cleanupPrint() {
+      if (cleaned) return;
+      cleaned = true;
+      document.title = prevTitle;
+      document.body.classList.remove('is-printing-note');
+      readerEl.removeAttribute('data-print-target');
+      if (rowEl) rowEl.removeAttribute('data-print-ancestor');
+      window.removeEventListener('afterprint', cleanupPrint);
+    }
+    window.addEventListener('afterprint', cleanupPrint);
+
+    var fontsReady = (document.fonts && document.fonts.ready)
+      ? Promise.race([document.fonts.ready, new Promise(function (r) { setTimeout(r, 450); })])
+      : Promise.resolve();
+
+    fontsReady.then(function () {
+      try {
+        window.print();
+      } finally {
+        setTimeout(cleanupPrint, 300);
+      }
+    });
+  }
+
+  function captureRenderedStudyHtml(previewKey) {
+    var readerEl = Array.from(document.querySelectorAll('.lecture-note-reader[data-reader-key]')).find(function (el) {
+      return el.dataset.readerKey === previewKey;
+    });
+    var mdEl = readerEl && readerEl.querySelector('.study-markdown');
+    if (!mdEl) return "";
+    var clone = mdEl.cloneNode(true);
+    clone.querySelectorAll('.study-code-copy, .logic-map-actions, script').forEach(function (node) {
+      node.remove();
+    });
+    clone.querySelectorAll('mark.study-search-hit').forEach(function (m) {
+      m.replaceWith(document.createTextNode(m.textContent || ''));
+    });
+    return clone.innerHTML || "";
+  }
+
   function exportSingleNotePdf(previewKey) {
     var downloadPreview = readingPreviews[previewKey];
     if (!downloadPreview || !downloadPreview.markdown) return Promise.resolve();
@@ -671,7 +685,8 @@
       docTitle = ((lesson && lesson.title) || "课堂笔记") + (isRefinedExport ? "-精编考点讲义" : "");
     }
     var filename = (courseTitle + "-" + docTitle + ".pdf").replace(/[/\\:*?"<>|\r\n]+/g, "-");
-    showToast("正在导出笔记…");
+    var renderedHtml = captureRenderedStudyHtml(previewKey);
+    showToast("正在生成矢量公式 PDF…");
     return fetch("/api/campus/export-pdf", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -681,6 +696,9 @@
         course_title: courseTitle,
         doc_title: docTitle,
         markdown: exportMarkdown,
+        rendered_html: renderedHtml,
+        is_refined: isRefinedExport,
+        allow_browser_print_fallback: true,
         filename: filename
       })
     }).then(function (response) {
@@ -689,6 +707,18 @@
           throw new Error((body && body.detail) || "导出笔记失败，请重试。");
         });
       }
+      var contentType = (response.headers.get("content-type") || "").toLowerCase();
+      if (contentType.indexOf("application/json") >= 0) {
+        return response.json().then(function (body) {
+          if (body && body.fallback === "browser_print") {
+            showToast("未检测到本机 Chrome/Edge 无头引擎，已自动切换为浏览器矢量打印（请选择「存储为 PDF」）。");
+            printVectorNotePdf(previewKey);
+            return;
+          }
+          throw new Error((body && body.detail) || "导出 PDF 失败。");
+        });
+      }
+      var engine = response.headers.get("x-pdf-engine") || "";
       return response.blob().then(function (blob) {
         var downloadUrl = URL.createObjectURL(blob);
         var link = document.createElement("a");
@@ -699,10 +729,39 @@
           link.remove();
           setTimeout(function () { URL.revokeObjectURL(downloadUrl); }, 0);
         }
-        showToast("已导出笔记");
+        showToast(engine.indexOf("headless:") === 0 ? "已静默导出矢量公式 PDF" : "已导出 PDF 笔记");
       });
     }).catch(function (err) {
       showToast((err && err.message) || "导出 PDF 失败。");
+    });
+  }
+
+  function exportTermNotesPdf(termKey) {
+    var cleanTerm = String(termKey || "").trim();
+    if (!cleanTerm) return exportBatchNotesPdf("");
+    var defaultName = (cleanTerm + "-笔记.zip").replace(/[/\\:*?"<>|\r\n]+/g, "-");
+    showToast("正在导出学期笔记包（" + defaultName + "）…");
+    var endpoint = "/api/campus/export-notes-zip?term=" + encodeURIComponent(cleanTerm);
+    return fetch(endpoint, { cache: "no-store" }).then(function (response) {
+      if (!response.ok) {
+        return response.json().catch(function () { return {}; }).then(function (body) {
+          throw new Error((body && body.detail) || "该学期当前暂无可导出的课程笔记。");
+        });
+      }
+      return response.blob().then(function (blob) {
+        var downloadUrl = URL.createObjectURL(blob);
+        var link = document.createElement("a");
+        link.href = downloadUrl;
+        link.download = defaultName;
+        document.body.appendChild(link);
+        try { link.click(); } finally {
+          link.remove();
+          setTimeout(function () { URL.revokeObjectURL(downloadUrl); }, 0);
+        }
+        showToast("已导出学期 PDF 笔记包（" + defaultName + "）");
+      });
+    }).catch(function (err) {
+      showToast((err && err.message) || "导出学期 PDF 笔记包失败。");
     });
   }
 
@@ -741,35 +800,6 @@
       });
     }).catch(function (err) {
       showToast((err && err.message) || "导出 PDF 笔记包失败。");
-    });
-  }
-
-  function exportTermNotesPdf(termKey) {
-    var cleanTerm = String(termKey || "").trim();
-    if (!cleanTerm) return exportBatchNotesPdf("");
-    var defaultName = (cleanTerm + "-笔记.zip").replace(/[/\\:*?"<>|\r\n]+/g, "-");
-    showToast("正在导出学期笔记包（" + defaultName + "）…");
-    var endpoint = "/api/campus/export-notes-zip?term=" + encodeURIComponent(cleanTerm);
-    return fetch(endpoint, { cache: "no-store" }).then(function (response) {
-      if (!response.ok) {
-        return response.json().catch(function () { return {}; }).then(function (body) {
-          throw new Error((body && body.detail) || "该学期当前暂无可导出的课程笔记。");
-        });
-      }
-      return response.blob().then(function (blob) {
-        var downloadUrl = URL.createObjectURL(blob);
-        var link = document.createElement("a");
-        link.href = downloadUrl;
-        link.download = defaultName;
-        document.body.appendChild(link);
-        try { link.click(); } finally {
-          link.remove();
-          setTimeout(function () { URL.revokeObjectURL(downloadUrl); }, 1000);
-        }
-        showToast("已导出学期 PDF 笔记包（" + defaultName + "）");
-      });
-    }).catch(function (err) {
-      showToast((err && err.message) || "导出学期 PDF 笔记包失败。");
     });
   }
 
@@ -985,9 +1015,9 @@
       }).join("") + '</ul></details>'
     ) : "";
     var noticeHtml = state.campus.cookieKeyMissing
-      ? '<p class="auto-track-notice" role="status">请在「教学网连接」重新扫码或登录，恢复自动巡检。</p>'
+      ? '<p class="auto-track-notice" role="status">🔑 当前浏览器尚未生成本地密钥，请在「连接设置」重新输入一次教学网密码以恢复自动巡检。</p>'
       : (!state.campus.configured
-        ? '<p class="auto-track-notice" role="status">请先在「教学网连接」登录，即可启用自动巡检。</p>'
+        ? '<p class="auto-track-notice" role="status">请先在「连接设置」保存教学网账号，即可启用打开网页静默自动巡检。</p>'
         : '');
     return '<section class="panel auto-track-panel" data-auto-track-panel aria-label="课程自动追踪设置">' +
       '<div class="auto-track-header">' +
@@ -1080,6 +1110,72 @@
     return String(termKey || "").replace("学年", "");
   }
 
+  function pruneStaleLocalCourses() {
+    var stale = state.campus.staleCourses || [];
+    var totalNotes = stale.reduce(function (acc, item) { return acc + Number(item.notes_count || 0); }, 0);
+    var msg =
+      "确定批量删除这 " + stale.length + " 门历史/非当前教学网的本地旧课程吗？\n\n" +
+      (totalNotes > 0
+        ? "⚠️ 这些旧课程共包含 " + totalNotes + " 份已整理笔记/总结，删除后不可恢复，建议先点击「批量导出 PDF 笔记 (.zip)」备份。\n\n"
+        : "") +
+      "仅会删除历史/旧课程，当前学期课程数据完全保留。";
+    if (typeof window.confirm === "function" && !window.confirm(msg)) {
+      return Promise.resolve();
+    }
+    var epoch = accountQuotaEpoch;
+    return requestJson("/api/campus/prune-stale-courses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delete_all_stale: true, confirm: true }),
+    }).then(function (result) {
+      if (epoch !== accountQuotaEpoch) return;
+      if (!result.ok || !result.body) {
+        showToast((result.body && result.body.detail) || "清理非同步课程失败，请稍后重试。");
+        return;
+      }
+      var removed = Number(result.body.removed || 0);
+      applyCampusCoursesPayload(result.body);
+      render();
+      showToast(removed > 0 ? "已清理 " + removed + " 门不同步的本地旧课程。" : "本地课程记录已与教学网保持同步。");
+    }).catch(function () {
+      if (epoch === accountQuotaEpoch) showToast("清理非同步课程失败，请稍后重试。");
+    });
+  }
+
+  function pruneSingleStaleCourse(courseId, title, notesCount) {
+    var cleanId = String(courseId || "").trim();
+    if (!cleanId) return Promise.resolve();
+    var cleanTitle = String(title || cleanId).replace(/\([^()]*学期[^()]*\)$/, "").trim() || cleanId;
+    var count = Number(notesCount || 0);
+    var msg =
+      "确定仅删除「" + cleanTitle + "」的本地课程数据吗？\n\n" +
+      (count > 0
+        ? "⚠️ 该课程包含 " + count + " 份本地笔记/总结，删除后不可恢复，建议先点击「批量导出 PDF 笔记 (.zip)」备份。\n\n"
+        : "") +
+      "仅会删除这 1 门指定课程，其他历史课程与当前学期数据完全保留。";
+    if (typeof window.confirm === "function" && !window.confirm(msg)) {
+      return Promise.resolve();
+    }
+    var epoch = accountQuotaEpoch;
+    return requestJson("/api/campus/prune-stale-courses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ course_ids: [cleanId], confirm: true }),
+    }).then(function (result) {
+      if (epoch !== accountQuotaEpoch) return;
+      if (!result.ok || !result.body) {
+        showToast((result.body && result.body.detail) || "删除指定课程失败，请稍后重试。");
+        return;
+      }
+      var removed = Number(result.body.removed || 0);
+      applyCampusCoursesPayload(result.body);
+      render();
+      showToast(removed > 0 ? "已仅删除指定旧课程「" + cleanTitle + "」。" : "未找到需要删除的指定课程。");
+    }).catch(function () {
+      if (epoch === accountQuotaEpoch) showToast("删除指定课程失败，请稍后重试。");
+    });
+  }
+
   function checkCampusSession(force, notify) {
     if (!state.campus.configured || state.campus.sessionChecking) return Promise.resolve();
     var epoch = accountQuotaEpoch;
@@ -1108,78 +1204,6 @@
         state.campus.sessionChecking = false;
         if (notify) showToast("检测教学网会话失败，请稍后重试。");
       }
-    });
-  }
-
-  function pruneSingleStaleCourse(courseId, title, notesCount) {
-    var cleanId = String(courseId || "").trim();
-    if (!cleanId) return Promise.resolve();
-    var cleanTitle = String(title || cleanId).replace(/\([^()]*学期[^()]*\)$/, "").trim() || cleanId;
-    var count = Number(notesCount || 0);
-    var msg =
-      "确定仅删除「" + cleanTitle + "」的本地课程数据吗？\n\n" +
-      (count > 0
-        ? "⚠️ 该课程包含 " + count + " 份本地笔记/总结，删除后不可恢复，建议先点击「批量导出 PDF 笔记」备份。\n\n"
-        : "") +
-      "仅会删除这 1 门指定课程，其他历史课程与当前学期数据完全保留。";
-    if (typeof window.confirm === "function" && !window.confirm(msg)) {
-      return Promise.resolve();
-    }
-    var epoch = accountQuotaEpoch;
-    return requestJson("/api/campus/prune-stale-courses", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ course_ids: [cleanId], confirm: true }),
-    }).then(function (result) {
-      if (epoch !== accountQuotaEpoch) return;
-      if (!result.ok || !result.body) {
-        showToast((result.body && result.body.detail) || "删除指定课程失败，请稍后重试。");
-        return;
-      }
-      var removed = Number(result.body.removed || 0);
-      applyCampusCoursesPayload(result.body);
-      render();
-      showToast(removed > 0 ? "已仅删除指定旧课程「" + cleanTitle + "」。" : "未找到需要删除的指定课程。");
-    }).catch(function () {
-      if (epoch === accountQuotaEpoch) showToast("删除指定课程失败，请稍后重试。");
-    });
-  }
-
-  function pruneStaleLocalCourses() {
-    var stale = state.campus.staleCourses || [];
-    if (!stale.length) {
-      showToast("当前没有可清理的历史/非同步旧课程。");
-      return Promise.resolve();
-    }
-    var totalNotes = stale.reduce(function (acc, item) {
-      return acc + Number((item && item.notes_count) || 0);
-    }, 0);
-    var msg =
-      "确定要一次性删除全部 " + stale.length + " 门非当前教学网的本地旧课程吗？\n\n" +
-      (totalNotes > 0
-        ? "⚠️ 这些课程中共包含 " + totalNotes + " 份本地笔记/总结，删除后无法恢复！建议先点击「批量导出 PDF 笔记」备份，或使用下方列表逐门仅删除指定课程。\n\n"
-        : "删除后将移除这些旧课程的本地课件与目录记录，且无法恢复。\n\n") +
-      "当前学期课程不受影响。";
-    if (typeof window.confirm === "function" && !window.confirm(msg)) {
-      return Promise.resolve();
-    }
-    var epoch = accountQuotaEpoch;
-    return requestJson("/api/campus/prune-stale-courses", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ delete_all_stale: true, confirm: true }),
-    }).then(function (result) {
-      if (epoch !== accountQuotaEpoch) return;
-      if (!result.ok || !result.body) {
-        showToast((result.body && result.body.detail) || "清理旧课程失败，请稍后重试。");
-        return;
-      }
-      var removed = Number(result.body.removed || 0);
-      applyCampusCoursesPayload(result.body);
-      render();
-      showToast(removed > 0 ? "已清理 " + removed + " 门不同步的本地旧课程。" : "本地课程记录已与教学网保持同步。");
-    }).catch(function () {
-      if (epoch === accountQuotaEpoch) showToast("清理旧课程失败，请稍后重试。");
     });
   }
 
@@ -1222,7 +1246,8 @@
   var lastAutoSyncAttemptAt = 0;
 
   function triggerAutoIncrementalSync() {
-    if (!state.activated || !state.campus.configured || state.campus.demoConnection || state.campus.catalogOutOfSync) {
+    var blockedByAccountChange = Boolean(state.campus.catalogOutOfSync && state.campus.syncMismatchReason === "account_changed");
+    if (!state.activated || !state.campus.configured || state.campus.demoConnection || blockedByAccountChange) {
       return Promise.resolve();
     }
     if (!state.campus.courses.length) return Promise.resolve();
@@ -1716,14 +1741,25 @@
     var isOutOfSync = Boolean(state.campus.catalogOutOfSync);
     if (!isOutOfSync && !forCredentialEdit) return "";
     var stale = state.campus.staleCourses || [];
-    var staleNames = stale.slice(0, 3).map(function (item) {
+    var newestTerm = state.campus.newestTerm || "";
+    var nonArchiveStale = stale.filter(function (item) {
+      var tk = String(item.term || "").trim();
+      return !newestTerm || !tk || tk === newestTerm;
+    });
+    // On the main dashboard, past-semester courses live cleanly inside their own semester tabs
+    // instead of cluttering the top of the screen with an alert box.
+    if (!forCredentialEdit && state.campus.syncMismatchReason !== "account_changed" && nonArchiveStale.length === 0) {
+      return "";
+    }
+    var displayStale = (!forCredentialEdit && nonArchiveStale.length > 0) ? nonArchiveStale : stale;
+    var staleNames = displayStale.slice(0, 3).map(function (item) {
       return String(item.title || item.id || "").replace(/\([^()]*学期[^()]*\)$/, "").trim();
     }).filter(Boolean);
-    var detailText = stale.length > 0
-      ? "本地安全保留了 " + stale.length + " 门历史学期或非当前教学网课程" + (staleNames.length ? "（" + staleNames.join("、") + (stale.length > 3 ? " 等" : "") + "）" : "") + "。日常同步绝不会自动删除你的历史笔记与课件；你可继续查阅/导出 PDF，或仅删除指定旧课程："
-      : "当前存在历史学期或换号前的本地课程记录。日常同步会自动保留这些历史资料，不会覆盖删除；如需清理，建议先导出 PDF 备份：";
-    var staleRows = stale.length > 0
-      ? '<ul class="campus-stale-list" data-stale-course-list>' + stale.map(function (item) {
+    var detailText = displayStale.length > 0
+      ? "本地安全保留了 " + displayStale.length + " 门非当前教学网课程" + (staleNames.length ? "（" + staleNames.join("、") + (displayStale.length > 3 ? " 等" : "") + "）" : "") + "。日常同步绝不会自动删除你的历史笔记与课件；你可继续查阅/导出 PDF，或仅删除指定旧课程："
+      : "当前存在历史本地课程记录。日常同步会自动保留历史资料，不会覆盖删除；如需清理，建议先导出 PDF 备份：";
+    var staleRows = displayStale.length > 0
+      ? '<ul class="campus-stale-list" data-stale-course-list>' + displayStale.map(function (item) {
           var cid = String(item.id || "");
           var rawTitle = String(item.title || cid);
           var cleanTitle = rawTitle.replace(/\([^()]*学期[^()]*\)$/, "").trim() || rawTitle;
@@ -1735,19 +1771,19 @@
           return '<li class="campus-stale-item">' +
             '<span class="campus-stale-meta"><strong>' + esc(cleanTitle) + '</strong>' +
             '<span class="campus-stale-badge">' + esc(metaParts.join(" · ")) + '</span></span>' +
-            '<button type="button" class="btn small quiet" data-action="prune-one-stale-course" data-course-id="' + esc(cid) + '" data-course-title="' + esc(cleanTitle) + '" data-notes-count="' + esc(String(notesCount)) + '">仅删除此课</button>' +
+            '<button type="button" class="btn btn-small btn-quiet" data-action="prune-one-stale-course" data-course-id="' + esc(cid) + '" data-course-title="' + esc(cleanTitle) + '" data-notes-count="' + esc(String(notesCount)) + '">仅删除此课</button>' +
             '</li>';
         }).join("") + '</ul>'
       : "";
     return '<div class="campus-export-hint" role="alert" data-campus-export-hint>' +
       '<div class="campus-export-hint-copy">' +
-      '<strong>📦 已安全保留历史学期 / 非当前教学网课程（同步不会覆盖删除）</strong>' +
+      '<strong>📦 已安全保留非当前教学网课程（同步不会覆盖删除）</strong>' +
       '<span>' + esc(detailText) + '</span>' +
       '</div>' +
       '<div class="campus-export-hint-actions">' +
       button("批量导出 PDF 笔记 (.zip)", "export-all-notes-pdf", { small: true, quiet: true }) +
       button("打开本地课程目录", "open-local-courses-dir", { small: true, quiet: true }) +
-      (stale.length > 1 ? button("批量清理全部旧课程", "prune-stale-courses", { small: true, quiet: true }) : "") +
+      (displayStale.length > 1 ? button("批量清理全部旧课程", "prune-stale-courses", { small: true, quiet: true }) : "") +
       '</div>' +
       staleRows +
       '</div>';
@@ -1851,17 +1887,20 @@
         (!isArchivedCourse && course.read_only ? '<p class="course-readonly-note" role="status">' + cachedCourseNotice(course) + '</p>' : '') + '</div><div class="course-card-footer">' + leftFooterBtn +
         button("查看课程", "open-campus-course", { small: true, quiet: true, attrs: { "data-course": course.id } }) + '</div></article>';
     }).join("");
+    var acctBadgeText = state.campus.username
+      ? ('当前学号：' + esc(state.campus.username) + ' · 已按学号独立隔离本地空间。 ')
+      : '教学网账号已验证并受本机加密保护。 ';
     var credentials = state.campus.configured && !state.recordings.editingCredentials
       ? (state.campus.sessionExpired
           ? '<p class="auto-track-notice" role="alert">⚠️ 当前保存的教学网 Cookie / 扫码会话已过期（本地已整理笔记与课件不受影响），请重新扫码续期。</p>'
           : '') +
-        '<p>' + (state.campus.sessionExpired ? '当前会话已失效，需重新验证以同步新课程或拉取回放。 ' : '教学网已连接。登录凭据以明文保存在本机 .env 中。 ') +
+        '<p>' + (state.campus.sessionExpired ? '当前会话已失效，需重新验证以同步新课程或拉取回放。 ' : acctBadgeText) +
         button(state.campus.sessionExpired ? "立即扫码续期" : "北大 App 扫码刷新", "recording-qr-open", { small: true, primary: true }) + ' ' +
         button(state.campus.sessionChecking ? "检测中…" : "重新检测状态", "campus-recheck-session", { small: true, quiet: true, disabled: Boolean(state.campus.sessionChecking) }) + ' ' +
-        button("更换账号", "recording-edit-credentials", { small: true, quiet: true }) + ' ' +
-        button("清除登录凭据", "recording-clear-credentials", { small: true, quiet: true }) + '</p>' + campusOverwriteExportHint()
+        button("切换/更换账号", "recording-edit-credentials", { small: true, quiet: true }) + ' ' +
+        button("清除本地密钥", "recording-clear-credentials", { small: true, quiet: true }) + '</p>' + campusOverwriteExportHint(true)
       : (state.campus.cookieKeyMissing
-          ? '<p class="auto-track-notice" role="status">当前登录凭据不可用，请用北大 App 扫码或重新输入学号和密码。</p>' + recordingCredentialsForm()
+          ? '<p class="auto-track-notice" role="status">🔑 当前尚未保存本地凭据密钥，可使用北大 App 扫码或重新输入教学网学号与密码。</p>' + recordingCredentialsForm()
           : recordingCredentialsForm());
     if (state.view === "campus-account") {
       return breadcrumb([{label:"我的课程", action:"open-dashboard"}, {label:"教学网连接"}]) +
@@ -1912,7 +1951,7 @@
         "toggle-local-recordings",
         { small: true, quiet: true }
       ) + '</span>' : '') +
-      '</div></div>' + termBarHtml + archiveStripHtml + campusOverwriteExportHint() + localRecordingsNoticeBar() + localRecordingsPanel(false) + autoTrackPanel() + recordingTaskStatus() + backgroundSyncStatus() + batchOrganizeStatus() + batchOrganizePanel() +
+      '</div></div>' + termBarHtml + archiveStripHtml + campusOverwriteExportHint(false) + localRecordingsNoticeBar() + localRecordingsPanel(false) + autoTrackPanel() + recordingTaskStatus() + backgroundSyncStatus() + batchOrganizeStatus() + batchOrganizePanel() +
        (state.campus.courses.some(function (course) { return !course.synced_at; }) ?
          '<p class="form-note hint">部分课程尚未更新，请先更新目录。</p>' : '') +
        (state.recordings.error ? '<p role="alert">' + esc(state.recordings.error) + '</p>' : '') +
@@ -4136,7 +4175,7 @@
         button(isRefinedView ? '导出精细整理 PDF' : '导出 PDF', 'campus-download-markdown', {
           small: true,
           primary: true,
-          attrs: { 'data-preview': key, 'title': '导出带板书截图的 PDF 讲义' }
+          attrs: { 'data-preview': key, 'title': '静默导出带 KaTeX 矢量公式与高清板书截图的 PDF 讲义' }
         }) +
         '<input type="search" class="reader-search-input" data-reader-search="' + esc(key) + '" aria-label="搜索笔记内容" placeholder="搜索笔记内容" value="' + esc(item.query || '') + '">' +
         (query ? '<small class="reader-search-count" data-reader-search-count>' + (content.count ? '找到 ' + content.count + ' 处' : '无匹配') + '</small>' : '') + '</div>'
@@ -5089,8 +5128,8 @@
         gpuSummary = '<p class="form-note" role="alert">' + esc(la.error) + '</p>';
       }
 
-      if (insp && insp.managed_directory) {
-        gpuSummary += '<p class="form-note">Coton 专用组件与模型目录 <code>' + esc(insp.managed_directory) + '</code></p>';
+      if (insp && insp.model_cache_dir) {
+        gpuSummary += '<p class="form-note">本地模型缓存目录：<code>' + esc(insp.model_cache_dir) + '</code>（随 Coton 解压目录保存，不占 C 盘）</p>';
       }
       var installerBox = "";
       if (la.installerOpen && !jobRunning) {
@@ -5148,9 +5187,6 @@
       var installBtnLabel = cudaReady
         ? "重新检测 / 切换版本"
         : (fwReady ? "检测显卡并安装 GPU CUDA 加速" : "检测显卡并一键安装本地 Whisper");
-      if (insp && insp.managed_directory) {
-        installBtnLabel = fwReady ? "重新安装本地 Whisper" : "安装本地 Whisper（CPU）";
-      }
       var localActions =
         '<div class="local-asr-actions">' +
         button(la.loading ? "正在检测显卡…" : installBtnLabel, "open-local-asr-installer", { primary: !cudaReady, small: true, disabled: Boolean(jobRunning || la.loading) }) +
@@ -5210,12 +5246,16 @@
       (loading ? '<section class="panel" role="status">正在读取当前本机 .env 模型配置…</section>' : '') +
       (state.models && state.models.error ? '<p class="form-note" role="alert">' + esc(state.models.error) + '</p>' : '') +
       '<form id="models-config-form" class="models-config-form" data-models-form>' +
+      '<section class="panel model-config-section" data-model-presets-box>' +
+      '<div class="model-section-head"><div><h2>1 · 快速选择模型服务商预设</h2><p class="form-note">一键填入接口地址与推荐模型，不会清空您已填的独立密钥。</p></div></div>' +
+      '<div class="model-presets-row">' + (presetButtons || '<span class="form-note">连接面板后将显示可用服务商预设。</span>') + '</div>' +
+      '</section>' +
       '<section class="panel model-config-section" data-model-llm-card>' +
-      '<div class="model-section-head"><div><h2>1 · 对话大模型（课堂笔记 · 精细整理 · 导图自测 · AI 问答）</h2></div>' +
+      '<div class="model-section-head"><div><h2>2 · 对话大模型（课堂笔记 · 精细整理 · 导图自测 · AI 问答）</h2></div>' +
       '<span class="nav-status-pill ' + (data.llm_configured ? 'is-ready' : 'is-pending') + '">' + (data.llm_configured ? '✓ 已配置' : '待配置') + '</span></div>' +
       '<div class="model-field-grid">' +
-      '<div class="model-field"><label class="field-label" for="model-openai-base-url">API Base URL（默认 DeepSeek，更换服务商可手动修改）</label>' +
-      '<input id="model-openai-base-url" type="text" class="text-input" autocomplete="off" placeholder="默认已填 DeepSeek 地址，切换其他模型可手动修改" value="' + esc(draft.openai_base_url) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-openai-base-url">API Base URL（OpenAI 兼容接口）</label>' +
+      '<input id="model-openai-base-url" type="text" class="text-input" autocomplete="off" placeholder="点击上方预设自动填充服务商 /v1 地址" value="' + esc(draft.openai_base_url) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-openai-api-key">API Key</label>' +
       '<div class="model-secret-row">' +
       '<input id="model-openai-api-key" type="password" class="text-input" autocomplete="new-password" placeholder="' + esc(openaiKeyHint) + '" value="' + esc(draft.openai_api_key) + '">' +
@@ -5224,9 +5264,9 @@
         : "") +
       '</div></div>' +
       '<div class="model-field"><label class="field-label" for="model-notes-model">主模型（NOTES_MODEL）</label>' +
-      '<input id="model-notes-model" type="text" class="text-input" autocomplete="off" placeholder="deepseek-flash / deepseek-v4-pro / qwen-plus" value="' + esc(draft.notes_model) + '"></div>' +
+      '<input id="model-notes-model" type="text" class="text-input" autocomplete="off" placeholder="deepseek-chat / gpt-4o / qwen-plus" value="' + esc(draft.notes_model) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-refine-model">精细整理专用模型（选填，REFINE_MODEL）</label>' +
-      '<input id="model-refine-model" type="text" class="text-input" autocomplete="off" placeholder="留空则默认复用主模型（可填推理强模型如 deepseek-v4-pro）" value="' + esc(draft.refine_model) + '"></div>' +
+      '<input id="model-refine-model" type="text" class="text-input" autocomplete="off" placeholder="留空则默认复用主模型（可填推理/长文本强模型如 deepseek-reasoner）" value="' + esc(draft.refine_model) + '"></div>' +
       '<div class="model-field"><label class="field-label" for="model-notes-strategy">默认笔记生成模式</label>' +
       '<select id="model-notes-strategy" class="text-input">' +
       '<option value="topics"' + (draft.notes_strategy === "topics" ? ' selected' : '') + '>按知识点模块精讲（推荐）</option>' +
@@ -5239,22 +5279,22 @@
       modelTestResultBanner("llm") +
       '</section>' +
       '<section class="panel model-config-section" data-model-vision-card>' +
-      '<div class="model-section-head"><div><h2>2 · 黑板板书与课件视觉识别（VLM OCR）</h2></div>' +
+      '<div class="model-section-head"><div><h2>3 · 黑板板书与课件视觉识别（VLM OCR）</h2></div>' +
       '<span class="nav-status-pill ' + (!draft.vision_enabled ? 'is-muted' : data.vision_configured ? 'is-ready' : 'is-pending') + '">' +
       (!draft.vision_enabled ? '已关闭' : data.vision_configured ? '✓ 可用' : '待配置') + '</span></div>' +
       '<label class="model-toggle-label"><input id="model-vision-enabled" type="checkbox"' + (draft.vision_enabled ? ' checked' : '') + '> <span>启用多模态视觉模型提取课堂黑板手写板书与数学公式（关闭则仅依赖语音转写 + PDF 课件文本）</span></label>' +
       '<div class="model-field-grid">' +
-      '<div class="model-field"><label class="field-label" for="model-vision-base-url">视觉模型 Base URL（默认阿里云百炼，更换可手改）</label>' +
-      '<input id="model-vision-base-url" type="text" class="text-input" autocomplete="off" placeholder="默认已填阿里云百炼地址，更换其他服务商可手动修改" value="' + esc(draft.vision_base_url) + '"></div>' +
-      '<div class="model-field"><label class="field-label" for="model-vision-api-key">视觉模型 API Key（与下方百炼 ASR 可共用）</label>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-base-url">视觉模型 Base URL（选填）</label>' +
+      '<input id="model-vision-base-url" type="text" class="text-input" autocomplete="off" placeholder="留空则复用主模型 Base URL" value="' + esc(draft.vision_base_url) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-api-key">视觉模型 API Key（选填）</label>' +
       '<div class="model-secret-row">' +
       '<input id="model-vision-api-key" type="password" class="text-input" autocomplete="new-password" placeholder="' + esc(visionKeyHint) + '" value="' + esc(draft.vision_api_key) + '">' +
       (data.vision_api_key_set && !draft.clear_vision_api_key
         ? button("清除已存 Key", "clear-model-key", { small: true, quiet: true, attrs: { "data-key-field": "vision_api_key" } })
         : "") +
       '</div></div>' +
-      '<div class="model-field"><label class="field-label" for="model-vision-model">视觉模型名称</label>' +
-      '<input id="model-vision-model" type="text" class="text-input" autocomplete="off" placeholder="默认 qwen3-vl-plus（更换其他服务商可手动修改）" value="' + esc(draft.vision_model) + '"></div>' +
+      '<div class="model-field"><label class="field-label" for="model-vision-model">视觉模型名称（选填）</label>' +
+      '<input id="model-vision-model" type="text" class="text-input" autocomplete="off" placeholder="如 qwen3-vl-plus / gpt-4o-mini（留空则复用主模型）" value="' + esc(draft.vision_model) + '"></div>' +
       '</div>' +
       '<div class="model-section-actions">' +
       button(testing === "vision" ? "正在测试视觉模型…" : "测试视觉模型连接", "test-model-connection", { small: true, quiet: true, disabled: Boolean(testing || saving || !draft.vision_enabled), attrs: { "data-target": "vision" } }) +
@@ -5262,12 +5302,12 @@
       modelTestResultBanner("vision") +
       '</section>' +
       '<section class="panel model-config-section" data-model-asr-card>' +
-      '<div class="model-section-head"><div><h2>3 · 课堂回放语音转写（ASR）</h2></div>' +
+      '<div class="model-section-head"><div><h2>4 · 课堂回放语音转写（ASR）</h2></div>' +
       '<span class="nav-status-pill ' + (data.asr_configured ? 'is-ready' : 'is-pending') + '">' + (data.asr_configured ? '✓ 已配置' : '待配置') + '</span></div>' +
       '<div class="model-asr-tabs" role="tablist" aria-label="语音转写后端">' +
+      button("OpenAI 兼容接口", "select-asr-backend", { small: true, primary: backend === "openai", quiet: backend !== "openai", attrs: { "data-backend": "openai" } }) +
       button("阿里云百炼（推荐中文）", "select-asr-backend", { small: true, primary: backend === "dashscope", quiet: backend !== "dashscope", attrs: { "data-backend": "dashscope" } }) +
       button("本机 Faster-Whisper", "select-asr-backend", { small: true, primary: backend === "local", quiet: backend !== "local", attrs: { "data-backend": "local" } }) +
-      button("OpenAI 兼容接口", "select-asr-backend", { small: true, primary: backend === "openai", quiet: backend !== "openai", attrs: { "data-backend": "openai" } }) +
       '</div>' +
       asrBackendPanel +
       '<div class="model-section-actions">' +
@@ -5277,7 +5317,7 @@
       '</section>' +
       '<div class="model-save-bar">' +
       button(saving ? "正在写入 .env…" : "保存模型配置并应用", "save-model-settings", { primary: true, disabled: Boolean(saving) }) +
-      '<span class="form-note">密钥以明文保存。留空会保留原值，删除时请先点「清除已存 Key」再保存。</span>' +
+      '<span class="form-note">保存后立即写入本机 <code>.env</code> 文件并热更新运行实例，无需重启服务。</span>' +
       '</div>' +
       '</form>';
   }
@@ -5287,215 +5327,38 @@
     return course.read_only_message || '这门课是上次缓存的本地目录；点击上方「更新课程目录」重新连接教学网。';
   }
 
-  function desktopUpdateBanner() {
-    var du = state.desktopUpdate;
-    if (!du || !du.available || !du.latest_version) return "";
-    var dl = du.download || { state: "idle" };
-    var activeDownload = dl.state === "downloading" || dl.state === "verifying" || dl.state === "ready" || dl.state === "failed";
-    if (!activeDownload && state.desktopUpdateDismissedVersion === du.latest_version) return "";
-
-    var headline = "发现新版本 v" + du.latest_version + "（当前 v" + (du.current_version || "") + "）";
-    var bodyHtml = "";
-    var actionsHtml = "";
-
-    if (dl.state === "downloading" || dl.state === "verifying") {
-      var pct = Math.max(0, Math.min(100, Math.round(Number(dl.percent) || 0)));
-      var detail = dl.state === "verifying"
-        ? "正在校验 SHA-256 完整性…"
-        : (dl.total_bytes
-          ? "正在下载 " + (dl.asset_name || "新版安装包") + " · " + pct + "%（" + formatTransfer(dl.downloaded_bytes) + " / " + formatTransfer(dl.total_bytes) + "）"
-          : "正在下载新版安装包… " + formatTransfer(dl.downloaded_bytes));
-      bodyHtml =
-        '<div class="desktop-update-progress">' +
-        '<progress class="recording-progress-bar" aria-label="下载更新进度" value="' + pct + '" max="100"></progress>' +
-        '<span>' + esc(detail) + '</span>' +
-        '</div>';
-      actionsHtml = button("前往发布页", "desktop-update-open-release", { small: true, quiet: true });
-    } else if (dl.state === "ready") {
-      var verifyText = dl.verified ? "（SHA-256 校验通过）" : "";
-      bodyHtml =
-        '<p class="desktop-update-desc is-ready">✓ 安装包已下载并自动打开' + esc(verifyText) +
-        '：请将弹出窗口中的 <strong>Coton</strong> 拖入「应用程序」替换旧版，重新打开即可完成更新（课程、笔记与配置会完整保留）。</p>';
-      actionsHtml =
-        button("重新打开安装包", "desktop-update-open-dmg", { small: true, primary: true }) +
-        button("前往发布页", "desktop-update-open-release", { small: true, quiet: true }) +
-        button("收起提示", "desktop-update-dismiss", { small: true, quiet: true, attrs: { "data-version": du.latest_version } });
-    } else {
-      var notesLine = du.release_notes ? du.release_notes + " · " : "";
-      bodyHtml =
-        '<p class="desktop-update-desc">' +
-        esc(notesLine + "更新不会影响你的课程、笔记、模型配置与账号数据。") +
-        '</p>' +
-        (dl.state === "failed" && dl.error
-          ? '<p class="desktop-update-error" role="alert">' + esc(dl.error) + '</p>'
-          : "");
-      actionsHtml =
-        (du.can_download_dmg
-          ? button(dl.state === "failed" ? "重试一键下载" : "一键下载并打开安装包", "desktop-update-download", { small: true, primary: true })
-          : button("前往下载新版", "desktop-update-open-release", { small: true, primary: true })) +
-        (du.can_download_dmg ? button("前往发布页", "desktop-update-open-release", { small: true, quiet: true }) : "") +
-        button("暂不提示", "desktop-update-dismiss", { small: true, quiet: true, attrs: { "data-version": du.latest_version } });
-    }
-
-    return (
-      '<section class="desktop-update-banner" data-block="desktop-update" role="status" aria-live="polite">' +
-      '<div class="desktop-update-head">' +
-      '<span class="desktop-update-badge">有可用更新</span>' +
-      '<strong>' + esc(headline) + '</strong>' +
-      '</div>' +
-      bodyHtml +
-      '<div class="desktop-update-actions">' + actionsHtml + '</div>' +
-      '</section>'
-    );
-  }
-
   function updateCard() {
     var copy = COPY.update;
-    var du = state.desktopUpdate;
     var u = state.update;
-    var currentVersion = (du && du.current_version) || (u && (u.current_version || u.version)) || "";
-    if (!currentVersion) return "";
-
-    if (du && du.repo) {
-      var dl = du.download || { state: "idle" };
-      var statusText = state.desktopUpdateChecking
-        ? "正在检查更新…"
-        : du.available && du.latest_version
-          ? (dl.state === "downloading"
-            ? "正在下载 v" + du.latest_version + " (" + Math.round(Number(dl.percent) || 0) + "%)"
-            : dl.state === "verifying"
-              ? "正在校验安装包…"
-              : dl.state === "ready"
-                ? "v" + du.latest_version + " 安装包已就绪"
-                : "发现新版本 v" + du.latest_version)
-          : du.status === "unavailable"
-            ? "离线或暂无法连接 GitHub"
-            : copy.up_to_date;
-      var cardAction = du.available && du.latest_version
-        ? (dl.state === "ready"
-          ? button("打开安装包", "desktop-update-open-dmg", { small: true, primary: true })
-          : dl.state === "downloading" || dl.state === "verifying"
-            ? ""
-            : du.can_download_dmg
-              ? button("一键更新", "desktop-update-download", { small: true, primary: true })
-              : button("前往更新", "desktop-update-open-release", { small: true, primary: true }))
-        : button(state.desktopUpdateChecking ? "检查中…" : "检查更新", "desktop-update-check", {
-            small: true,
-            quiet: true,
-            disabled: Boolean(state.desktopUpdateChecking)
-          });
+    if (!u || !u.current_version) return "";
+    if (!u.supported) {
       return (
-        '<div class="update-card' + (du.available ? " is-available" : "") + '" data-block="update">' +
-        '<div class="update-card-row"><div class="account-name">' +
-        esc(template(copy.version, { version: currentVersion })) +
-        '</div>' + cardAction + '</div>' +
-        '<p class="update-card-status">' + esc(statusText) + '</p>' +
-        '</div>'
-      );
-    }
-
-    var legacyStatus = u && u.status;
-    var legacyAvailable = u && (u.available_version || u.latest_version);
-    if (!legacyStatus || legacyStatus === "desktop_managed" || legacyStatus === "unavailable") {
-      return (
-        '<div class="update-card" data-block="update"><div class="account-name">' +
-        esc(template(copy.version, { version: currentVersion })) +
-        '</div><p class="update-card-status">' +
+        '<div class="update-card"><div class="account-name">' +
+        esc(template(copy.version, { version: u.current_version })) +
+        '</div><p>' +
         esc(copy.desktop_managed) +
         "</p></div>"
       );
     }
-    var isAvailable = legacyStatus === "available" || legacyStatus === "requested" || legacyStatus === "deferred";
-    var status = isAvailable && legacyAvailable
-      ? template(copy.available, { version: legacyAvailable })
+    var status = u.available
+      ? template(copy.available, { version: u.latest_version })
       : copy.up_to_date;
-    var action = isAvailable && legacyAvailable
-      ? button(legacyStatus === "requested" ? copy.requested : legacyStatus === "deferred" ? copy.retry : copy.action, "request-update", {
+    var action = u.available
+      ? button(u.requested ? copy.requested : u.deferred ? copy.retry : copy.action, "update", {
           small: true,
-          disabled: legacyStatus === "requested",
-          attrs: { "data-version": legacyAvailable }
+          disabled: u.requested,
+          attrs: { "data-version": u.latest_version }
         })
       : "";
     return (
-      '<div class="update-card" data-block="update"><div class="account-name">' +
-      esc(template(copy.version, { version: currentVersion })) +
-      '</div><p class="update-card-status">' +
+      '<div class="update-card"><div class="account-name">' +
+      esc(template(copy.version, { version: u.current_version })) +
+      "</div><p>" +
       esc(status) +
       "</p>" +
       action +
       "</div>"
     );
-  }
-
-  function startDesktopUpdateDownload() {
-    writeDismissedUpdateVersion("");
-    return requestJson("/api/update/desktop/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}"
-    }).then(function (result) {
-      if (!result.ok) {
-        var err = (result.body && result.body.detail) || "启动下载失败，请前往发布页手动下载。";
-        showToast(err);
-        return;
-      }
-      if (result.body) {
-        state.desktopUpdate = result.body;
-        render();
-        scheduleDesktopUpdatePoll();
-      }
-      showToast("正在后台下载新版安装包，完成后将自动打开。");
-    });
-  }
-
-  function openDesktopReleasePage() {
-    return requestJson("/api/update/desktop/open-release", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}"
-    }).then(function (result) {
-      if (!result.ok) {
-        showToast((result.body && result.body.detail) || "无法打开浏览器，请手动访问 GitHub Releases。");
-        return;
-      }
-      showToast("已在浏览器中打开发布页。");
-    });
-  }
-
-  function openDesktopDownloadedDmg() {
-    return requestJson("/api/update/desktop/open-dmg", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}"
-    }).then(function (result) {
-      if (!result.ok) {
-        showToast((result.body && result.body.detail) || "未找到安装包，请重新下载。");
-        return;
-      }
-      showToast("已打开新版安装包，请将 Coton 拖入「应用程序」替换旧版。");
-    });
-  }
-
-  function checkDesktopUpdateManual() {
-    if (state.desktopUpdateChecking) return Promise.resolve();
-    return loadDesktopUpdate(true).then(function (du) {
-      if (du && du.available && du.latest_version) {
-        writeDismissedUpdateVersion("");
-        render();
-        showToast("发现新版本 v" + du.latest_version + "，可点击「一键更新」下载。");
-      } else if (du && du.status === "up_to_date") {
-        render();
-        showToast("当前已是最新版本 v" + du.current_version + "。");
-      } else {
-        render();
-        showToast("暂无法连接到 GitHub 检查更新，请检查网络或代理后重试。");
-      }
-    });
-  }
-
-  function dismissDesktopUpdate(version) {
-    if (version) writeDismissedUpdateVersion(version);
-    render();
   }
 
   function requestUpdate(version) {
@@ -5506,7 +5369,8 @@
     }).then(function (result) {
       if (!result.ok) return showToast(COPY.update.request_failed);
       var status = result.body && result.body.status;
-      if (state.update) state.update.status = status;
+      state.update.requested = status === "requested";
+      state.update.deferred = status === "deferred";
       render();
       showToast(status === "deferred" ? COPY.update.deferred : COPY.update.requested);
     });
@@ -5530,7 +5394,7 @@
     var campusPill = !state.campus.configured
       ? '<span class="nav-status-pill">未连接</span>'
       : state.campus.sessionExpired
-        ? '<span class="nav-status-pill is-expired" title="教学网登录会话已过期，请重新扫码或登录">已过期</span>'
+        ? '<span class="nav-status-pill is-pending" title="教学网登录状态已过期，点击重新扫码">已过期</span>'
         : '<span class="nav-status-pill is-connected">已连接</span>';
     return (
       '<div class="app-shell"><aside class="sidebar" aria-label="' +
@@ -5575,7 +5439,6 @@
       activeModelSummaryCard("mobile") + updateCard() + supportCard() +
       '</div></details></header>' +
       '<main class="main"><div class="main-inner">' +
-      desktopUpdateBanner() +
       content +
       "</div></main></div>"
     );
@@ -5725,6 +5588,12 @@
     var total = Math.max(0, Number(task.progress_total) || 0);
     var remaining = Math.max(0, Number(task.progress_remaining) || (total ? total - done : 0));
     var isNoteUnit = isNoteProgressUnit(task.progress_unit);
+    var isRefineUnit = task.progress_unit === "refine_note" || task.progress_unit === "refine_only";
+    var overallPercent = (task.kind === "process" || task.kind === "refine") &&
+      typeof task.progress_percent === "number" && task.progress_percent > 0;
+    var percent = overallPercent
+      ? (task.state === "done" ? 100 : Math.max(1, Math.min(99, Math.round(task.progress_percent))))
+      : (total ? Math.min(100, Math.round(done / total * 100)) : 0);
     var detail = task.progress_unit === "bytes"
       ? (total ? formatTransfer(done) + " / " + formatTransfer(total) : formatTransfer(task.bytes_done))
       : task.progress_unit === "segments" ? done + " / " + total + " 段录像"
@@ -5732,11 +5601,12 @@
         (total ? " / " + formatAudioPosition(total) : "") + " 音频"
       : task.progress_unit === "audio_parts" ? done + " / " + total + " 段音频"
       : task.progress_unit === "整合笔记" ? "正在整合课堂笔记"
+      : isRefineUnit ? (String(task.stage || "").indexOf("正在") === 0 ? task.stage : "正在" + (task.stage || "精细整理"))
       : isNoteUnit ? "已完成 " + done + " / " + total + " 个知识点"
       : task.progress_unit === "courses" ? "已完成 " + done + " / " + total + " 门课程"
       : task.progress_unit === "items" ? "已完成 " + done + " / " + total + " 项"
       : task.progress_unit === "remux" ? "正在合成录像文件" : "请稍候";
-    if (total && task.progress_unit !== "remux") {
+    if (total && task.progress_unit !== "remux" && !isRefineUnit) {
       detail += " · 剩余 " + taskRemainingText(task, remaining) + " " + taskUnitName(task);
     }
     if (task.progress_unit === "audio_extract" && Number(task.bytes_done) > 0) {
@@ -5749,20 +5619,11 @@
     if (task.speed_bps && (task.progress_unit === "bytes" || task.progress_unit === "segments" || task.progress_unit === "audio_extract")) {
       detail += " · " + formatTransfer(task.speed_bps) + "/秒";
     }
-    // Keep the lecture bar determinate even while switching between stages.
-    if (task.kind === "process" || task.kind === "refine") {
-      var overall = task.state === "done" ? 100 :
-        Math.max(0, Math.min(99, Math.round(Number(task.progress_percent) || 0)));
-      var showDetail = task.progress_unit === "audio_extract" || task.progress_unit === "audio_parts";
-      var summary = "总进度 " + overall + "%" + (showDetail ? " · " + detail : "");
-      return '<div class="recording-progress"><progress class="recording-progress-bar" aria-label="总进度" ' +
-        'value="' + overall + '" max="100"></progress><span>' + esc(summary) + '</span></div>';
-    }
-    var percent = total ? Math.min(100, Math.round(done / total * 100)) : 0;
     if (task.current_item) detail += " · " + task.current_item;
     return '<div class="recording-progress"><progress class="recording-progress-bar" aria-label="' + esc(campusReadError(task.stage)) + '进度" ' +
-      (total ? 'value="' + esc(done) + '" max="' + esc(total) + '"' : '') + '></progress>' +
-      '<span>' + esc(total ? percent + "% · " + detail : detail) + '</span></div>';
+      (overallPercent ? 'value="' + esc(percent) + '" max="100"'
+        : total ? 'value="' + esc(done) + '" max="' + esc(total) + '"' : '') + '></progress>' +
+      '<span>' + esc((overallPercent || total) ? percent + "% · " + detail : detail) + '</span></div>';
   }
 
   function slideVerifyPromptBanner() {
@@ -5814,7 +5675,8 @@
       task.progress_unit === "audio_parts" ? "音频流式转写" : (task.stage || "转写并生成笔记");
     var stepPrefix = task.stage_total
       ? "第 " + Math.max(1, Number(task.stage_index) || 1) + "/" + task.stage_total + " 步 · " : "";
-    var message = task.state === "running" ? stepPrefix + "正在" + activeStage.replace(/^正在/, "").replace(/…+$/, "") + "…" :
+    var runningLabel = (String(activeStage).indexOf("正在") === 0 ? String(activeStage) : ("正在" + activeStage)).replace(/(?:…|\.{3})+$/, "");
+    var message = task.state === "running" ? stepPrefix + runningLabel + "…" :
       task.state === "done" || task.state === "partial" || task.state === "cancelled" ? task.stage : task.error || "处理未完成，请稍后重试。";
     if ((task.kind === "sync" || task.kind === "summary") && task.state === "done" && Number(task.summary_created) === 0 && Number(task.summary_existing) > 0)
       message = (task.kind === "sync" ? "课程目录更新完成；" : "") + "复用已有课程总结 " + task.summary_existing + " 页，本轮未生成新总结。";
@@ -6266,13 +6128,9 @@
   }
 
   function uninstallLocalAsr() {
-    var managed = state.localAsr && state.localAsr.inspection && state.localAsr.inspection.managed_directory;
-    var message = managed
-      ? "确认卸载 Coton 专用的 Whisper 组件，并删除它下载的模型吗？再次使用需重新下载。其他应用的模型和课程资料将保留。"
-      : "确定卸载本机 Faster-Whisper 与 CUDA 运行库吗？";
-    confirmAction(message).then(function (ok) {
+    confirmAction("确定卸载本机 Faster-Whisper 与 CUDA 运行库，并一并清理 Coton 目录内已下载的 Whisper 模型权重吗？（可释放 0.5–3 GB 空间，课程与笔记均保留）").then(function (ok) {
       if (!ok) return;
-      requestJson("/api/settings/local-asr/uninstall" + (managed ? "?remove_models=true" : ""), { method: "POST" }).then(function (result) {
+      requestJson("/api/settings/local-asr/uninstall?remove_models=true", { method: "POST" }).then(function (result) {
         if (!result.ok || !result.body) {
           showToast((result.body && result.body.detail) || "启动卸载失败。");
           return;
@@ -6472,6 +6330,14 @@
         state.campus.sessionExpired = false;
         state.campus.sessionStatus = "valid";
         state.campus.cookieKeyMissing = false;
+        if (result.body.username && state.campus.username && state.campus.username !== result.body.username) {
+          state.campus.termFilter = "";
+          state.campus.courseCache = {};
+          state.campus.course = null;
+          state.campus.courseId = "";
+          Object.keys(readingPreviews).forEach(function (k) { delete readingPreviews[k]; });
+        }
+        if (result.body.username) state.campus.username = String(result.body.username);
         state.recordings.editingCredentials = false;
         state.recordings.credentialsError = "";
         state.recordings.error = "";
@@ -6663,6 +6529,14 @@
       state.campus.sessionExpired = false;
       state.campus.sessionStatus = "valid";
       state.campus.cookieKeyMissing = false;
+      if (result.body.username && state.campus.username && state.campus.username !== result.body.username) {
+        state.campus.termFilter = "";
+        state.campus.courseCache = {};
+        state.campus.course = null;
+        state.campus.courseId = "";
+        Object.keys(readingPreviews).forEach(function (k) { delete readingPreviews[k]; });
+      }
+      if (result.body.username) state.campus.username = String(result.body.username);
       state.recordings.editingCredentials = false;
       state.recordings.error = "";
       password.value = "";
@@ -7058,11 +6932,6 @@
       saveModelSettings();
     }
     else if (action === "request-update") requestUpdate(target.dataset.version);
-    else if (action === "desktop-update-download") startDesktopUpdateDownload();
-    else if (action === "desktop-update-open-release") openDesktopReleasePage();
-    else if (action === "desktop-update-open-dmg") openDesktopDownloadedDmg();
-    else if (action === "desktop-update-check") checkDesktopUpdateManual();
-    else if (action === "desktop-update-dismiss") dismissDesktopUpdate(target.dataset.version);
     else if (action === "revoke-notion") disconnectNotion();
     else if (action === "connect-notion") connectNotion();
     else if (action === "open-dashboard") openDashboard();
@@ -7248,6 +7117,9 @@
         modePreview.noteMode = target.dataset.mode === 'refined' ? 'refined' : 'raw';
         render();
       }
+    }
+    else if (action === 'campus-print-vector-pdf') {
+      printVectorNotePdf(target.dataset.preview);
     }
     else if (action === 'campus-download-markdown' || action === 'campus-download-pdf') {
       exportSingleNotePdf(target.dataset.preview);
@@ -7775,7 +7647,7 @@
       hiddenRecordingPollTicks = 0;
     }
     pollRecordingTask();
-  }, 1500);
+  }, 1000);
   window.setInterval(function () {
     if (!document.hidden) {
       pollRecordingTask(true);
@@ -7836,7 +7708,6 @@
       }
     });
     window.addEventListener("pagehide", notifyClose);
-    // Safari / WKWebView bfcache restores pages via pageshow without re-running scripts.
     window.addEventListener("pageshow", function (event) {
       if (event && event.persisted) {
         connectStream();

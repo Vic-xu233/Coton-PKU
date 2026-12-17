@@ -258,75 +258,6 @@ def test_unexpected_process_failure_names_stage_and_keeps_details_private(
     assert len(result["failure_id"]) == 8
 
 
-@pytest.mark.parametrize("unit", ["bytes", "segments", "courses", "items"])
-def test_lecture_progress_does_not_finish_on_a_completed_subtask(tmp_path, unit):
-    manager = recordings_api.RecordingWorkManager(settings(tmp_path))
-    work = manager._work = recordings_api.Work(kind="process")
-    manager._stage("下载录像" if unit in ("bytes", "segments") else "读取目录")
-    manager._progress(100, 100, unit, 0)
-    assert 0 < work.progress_percent <= 5
-    manager._stage("转写并生成笔记")
-    manager._progress(2430 * 16000, 7138 * 16000, "audio_extract", 0)
-    assert work.progress_percent == 10
-    assert work.progress_remaining == 4708 * 16000
-    manager._progress(1, 1, "unknown", 0)
-    assert work.progress_percent == 10
-    manager._progress(1, 1, "audio_parts", 0)
-    manager._progress(1, 1, "bytes", 0)
-    assert work.progress_percent == 65
-    manager._stage("保存")
-    assert work.progress_percent == 65
-    manager._run(lambda: "")
-    assert (work.state, work.progress_percent) == ("done", 100)
-
-
-@pytest.mark.parametrize("kind", ["process", "refine"])
-@pytest.mark.parametrize("unit", ["bytes", "segments"])
-def test_prefetch_preserves_audio_time_until_stage_changes(tmp_path, kind, unit):
-    manager = recordings_api.RecordingWorkManager(settings(tmp_path))
-    work = manager._work = recordings_api.Work(kind=kind)
-    manager._progress(2430 * 16000, 7138 * 16000, "audio_extract", 0)
-    manager._progress(100, 100, unit, 100)
-    assert work.progress_unit == "audio_extract" and work.progress_percent == 10
-    assert (work.progress_done, work.progress_total, work.progress_remaining) == (
-        2430 * 16000, 7138 * 16000, 4708 * 16000)
-    manager._progress(1, 3, "audio_parts", 0)
-    manager._progress(100, 100, unit, 100)
-    assert work.progress_unit == "audio_parts" and work.progress_remaining == 2
-    manager._stage("重新获取录像以补充课堂画面")
-    manager._progress(1, 2, unit, 1)
-    assert work.progress_unit == unit and work.progress_done == 1
-
-
-@pytest.mark.parametrize("kind", ["process", "refine"])
-def test_lecture_progress_reserves_refinement_and_finishes_once(tmp_path, kind):
-    manager = recordings_api.RecordingWorkManager(settings(tmp_path))
-    work = manager._work = recordings_api.Work(kind=kind, auto_refine=kind == "process")
-    manager._progress(1, 1, "整合笔记", 0)
-    assert work.progress_percent == 85
-    report = manager._refine_progress(only=False)
-    report(50, "生成精编讲义")
-    assert 85 < work.progress_percent < 99
-    report(98, "保存精编讲义")
-    assert work.progress_percent == 99
-    manager._run(lambda: "")
-    assert (work.state, work.progress_percent) == ("done", 100)
-
-
-def test_lecture_progress_standalone_refine_failure_and_normal_download(tmp_path):
-    manager = recordings_api.RecordingWorkManager(settings(tmp_path))
-    work = manager._work = recordings_api.Work(kind="refine")
-    manager._refine_progress(only=True)(50, "生成精编讲义")
-    assert work.progress_percent == 50
-    def fail():
-        raise ValueError("refinement failed")
-    manager._run(fail)
-    assert (work.state, work.progress_percent) == ("failed", 50)
-    manager._work = recordings_api.Work(kind="download")
-    manager._progress(3, 4, "segments", 0)
-    assert manager._work.progress_percent == 75
-
-
 def test_process_progress_walks_stage_labels_and_never_resets_percent(tmp_path):
     """Lecture organization shows one bar climbing 0-100, not three restarts."""
     manager = recordings_api.RecordingWorkManager(settings(tmp_path))
@@ -355,7 +286,7 @@ def test_process_progress_walks_stage_labels_and_never_resets_percent(tmp_path):
 
 
 @pytest.mark.parametrize(("unit", "done", "total", "stage", "expected"), [
-    ("segments", 3, 4, "下载录像", ("下载录像", 4)),
+    ("segments", 3, 4, "下载录像", ("下载录像", 75)),
     ("items", 1, 0, "读取目录", ("读取目录", 0)),
     ("items", 1, 0, "", ("转写并生成笔记", 0)),
     ("audio_extract", -48000, 96000, "转写并生成笔记", ("提取音轨", 5)),

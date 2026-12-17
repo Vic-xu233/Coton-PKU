@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from .knowledge_notes import PREVIOUS_EDITING_RULES, EDITING_RULES
 from .note_editor import fingerprint, transcript_parts, write_json, report_path
+from .storage_paths import win_long_path
 from .ai_provider import LLM_REQUEST_MAX_BYTES, llm_request_body_size
 
 POLICY = "faithful-transcript-notes-v4"
@@ -186,7 +187,7 @@ def _topic_read(cache, key):
     if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
         raise RuntimeError("本地笔记保存记录的身份无效，原文件保留；请点击「重新生成笔记」。")
     try:
-        record = json.loads((cache / (key + ".json")).read_text("utf-8"))
+        record = json.loads(win_long_path(cache / (key + ".json")).read_text("utf-8"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -231,7 +232,7 @@ def _topic_response(cache, stage, system, payload, prompt, model, identity, ask)
 def _topic_saved_body(target, transcript, sources=None):
     """Reconstruct completed output using its original requests and policy."""
     try:
-        report = json.loads(report_path(target).read_text("utf-8"))
+        report = json.loads(win_long_path(report_path(target)).read_text("utf-8"))
         if (report["policy"] != TOPIC_POLICY or report["status"] != "organized"
                 or report["assessment"] != "organization-not-content-certification"
                 or report.get("content_complete") is not None
@@ -271,7 +272,7 @@ def _topic_saved_body(target, transcript, sources=None):
 def topic_record_issues(target, transcript, sources=None):
     """Verify saved requests and bytes; never grade prose or require citations."""
     try:
-        if target.read_text('utf-8') != _topic_saved_body(target, transcript, sources):
+        if win_long_path(target).read_text('utf-8') != _topic_saved_body(target, transcript, sources):
             raise RuntimeError('saved note changed')
     except (OSError, RuntimeError, ValueError):
         return ["本地笔记的来源或保存记录不完整（可能曾被手动修改或中断），原文件保留；请点击「重新整理」生成最新笔记。"]
@@ -399,7 +400,7 @@ def _key(payload, model, identity, system=SYSTEM):
 
 
 def _read(cache, key):
-    path = cache / (key + ".json")
+    path = win_long_path(cache / (key + ".json"))
     try:
         record = json.loads(path.read_text("utf-8"))
     except FileNotFoundError:
@@ -433,7 +434,7 @@ def _body(title, responses):
 def _saved_body(target, transcript, sources=None):
     """Reconstruct the exact saved v4 output, independent of current settings."""
     try:
-        report = json.loads(report_path(target).read_text("utf-8"))
+        report = json.loads(win_long_path(report_path(target)).read_text("utf-8"))
         if (report["policy"] != POLICY or report["status"] != "organized"
                 or report["transcript_sha256"] != fingerprint(transcript)
                 or (sources is not None and report["sources_sha256"] != fingerprint(sources))
@@ -471,7 +472,7 @@ def _saved_body(target, transcript, sources=None):
 def record_issues(target, transcript, sources=None):
     """Check source and saved bytes, without judging the generated language."""
     try:
-        if target.read_text('utf-8') != _saved_body(target, transcript, sources):
+        if win_long_path(target).read_text('utf-8') != _saved_body(target, transcript, sources):
             raise RuntimeError('saved note changed')
     except (OSError, RuntimeError, ValueError):
         return ["本地笔记的来源或保存记录不完整（可能曾被手动修改或中断），原文件保留；请点击「重新整理」生成最新笔记。"]
@@ -479,19 +480,20 @@ def record_issues(target, transcript, sources=None):
 
 
 def _commit_body(target, body):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + f".{uuid4().hex}.tmp")
+    safe_target = win_long_path(target)
+    safe_target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = win_long_path(target.with_name(target.name + f".{uuid4().hex[:8]}.tmp"))
     try:
         temporary.write_text(body, 'utf-8')
-        temporary.replace(target)
+        temporary.replace(safe_target)
     finally:
         temporary.unlink(missing_ok=True)
 
 
 def restore_saved_note(target, transcript, sources=None):
     """Finish a failed local commit without a new model request or receipt."""
-    receipt=report_path(target)
-    if target.exists() or not receipt.exists():
+    receipt=win_long_path(report_path(target))
+    if win_long_path(target).exists() or not receipt.exists():
         return False
     try:
         report=json.loads(receipt.read_text('utf-8'))

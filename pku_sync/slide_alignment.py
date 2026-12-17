@@ -291,8 +291,11 @@ def load_or_build_timeline(keyframes: list[dict], keyframe_directory: Path,
     directory = Path(keyframe_directory)
     stored = directory / ALIGNMENT_FILENAME
     titles = sorted({title for title, _ in _deck_paths(sources, Path(course_directory))})
+    from .storage_paths import win_long_path
+
+    safe_stored = win_long_path(stored)
     try:
-        payload = json.loads(stored.read_text("utf-8"))
+        payload = json.loads(safe_stored.read_text("utf-8"))
         if (payload.get("version") == _ALIGNMENT_VERSION
                 and sorted(payload.get("decks") or {}) == titles
                 and payload.get("frames") == len(keyframes)):
@@ -305,12 +308,12 @@ def load_or_build_timeline(keyframes: list[dict], keyframe_directory: Path,
                               duration=duration)
     if timeline.get("anchors"):
         try:
-            directory.mkdir(parents=True, exist_ok=True)
-            temporary = stored.with_name(stored.name + ".tmp")
+            win_long_path(directory).mkdir(parents=True, exist_ok=True)
+            temporary = win_long_path(stored.with_name(stored.name + ".tmp"))
             temporary.write_text(json.dumps(
                 {"version": _ALIGNMENT_VERSION, "frames": len(keyframes), **timeline},
                 ensure_ascii=False, indent=1), "utf-8")
-            temporary.replace(stored)
+            temporary.replace(safe_stored)
         except OSError as exc:
             logger.warning("slide alignment could not be saved: %s", type(exc).__name__)
     return timeline

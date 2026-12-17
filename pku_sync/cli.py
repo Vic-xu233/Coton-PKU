@@ -705,6 +705,9 @@ def panel_cmd(
     from .panel.webapi import create_app
     from .autoupdate import UpdateService, fetch_release_version
     from .config import settings
+    from .storage_paths import configure_portable_storage
+
+    configure_portable_storage(getattr(settings, "data_dir", None), cleanup_temp=True)
 
     host = "127.0.0.1"  # 本地面板只绑回环地址
     connection_service = None

@@ -1720,7 +1720,7 @@
         button(isRefinedView ? '导出精细整理 PDF' : '导出 PDF', 'campus-download-markdown', {
           small: true,
           primary: true,
-          attrs: { 'data-preview': key, 'title': '导出带板书截图的 PDF 讲义' }
+          attrs: { 'data-preview': key, 'title': '静默导出带 KaTeX 矢量公式与高清板书截图的 PDF 讲义' }
         }) +
         '<input type="search" class="reader-search-input" data-reader-search="' + esc(key) + '" aria-label="搜索笔记内容" placeholder="搜索笔记内容" value="' + esc(item.query || '') + '">' +
         (query ? '<small class="reader-search-count" data-reader-search-count>' + (content.count ? '找到 ' + content.count + ' 处' : '无匹配') + '</small>' : '') + '</div>'

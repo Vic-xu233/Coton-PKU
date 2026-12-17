@@ -344,13 +344,9 @@
   }
 
   function uninstallLocalAsr() {
-    var managed = state.localAsr && state.localAsr.inspection && state.localAsr.inspection.managed_directory;
-    var message = managed
-      ? "确认卸载 Coton 专用的 Whisper 组件，并删除它下载的模型吗？再次使用需重新下载。其他应用的模型和课程资料将保留。"
-      : "确定卸载本机 Faster-Whisper 与 CUDA 运行库吗？";
-    confirmAction(message).then(function (ok) {
+    confirmAction("确定卸载本机 Faster-Whisper 与 CUDA 运行库，并一并清理 Coton 目录内已下载的 Whisper 模型权重吗？（可释放 0.5–3 GB 空间，课程与笔记均保留）").then(function (ok) {
       if (!ok) return;
-      requestJson("/api/settings/local-asr/uninstall" + (managed ? "?remove_models=true" : ""), { method: "POST" }).then(function (result) {
+      requestJson("/api/settings/local-asr/uninstall?remove_models=true", { method: "POST" }).then(function (result) {
         if (!result.ok || !result.body) {
           showToast((result.body && result.body.detail) || "启动卸载失败。");
           return;
@@ -550,6 +546,14 @@
         state.campus.sessionExpired = false;
         state.campus.sessionStatus = "valid";
         state.campus.cookieKeyMissing = false;
+        if (result.body.username && state.campus.username && state.campus.username !== result.body.username) {
+          state.campus.termFilter = "";
+          state.campus.courseCache = {};
+          state.campus.course = null;
+          state.campus.courseId = "";
+          Object.keys(readingPreviews).forEach(function (k) { delete readingPreviews[k]; });
+        }
+        if (result.body.username) state.campus.username = String(result.body.username);
         state.recordings.editingCredentials = false;
         state.recordings.credentialsError = "";
         state.recordings.error = "";
@@ -741,6 +745,14 @@
       state.campus.sessionExpired = false;
       state.campus.sessionStatus = "valid";
       state.campus.cookieKeyMissing = false;
+      if (result.body.username && state.campus.username && state.campus.username !== result.body.username) {
+        state.campus.termFilter = "";
+        state.campus.courseCache = {};
+        state.campus.course = null;
+        state.campus.courseId = "";
+        Object.keys(readingPreviews).forEach(function (k) { delete readingPreviews[k]; });
+      }
+      if (result.body.username) state.campus.username = String(result.body.username);
       state.recordings.editingCredentials = false;
       state.recordings.error = "";
       password.value = "";
@@ -1136,11 +1148,6 @@
       saveModelSettings();
     }
     else if (action === "request-update") requestUpdate(target.dataset.version);
-    else if (action === "desktop-update-download") startDesktopUpdateDownload();
-    else if (action === "desktop-update-open-release") openDesktopReleasePage();
-    else if (action === "desktop-update-open-dmg") openDesktopDownloadedDmg();
-    else if (action === "desktop-update-check") checkDesktopUpdateManual();
-    else if (action === "desktop-update-dismiss") dismissDesktopUpdate(target.dataset.version);
     else if (action === "revoke-notion") disconnectNotion();
     else if (action === "connect-notion") connectNotion();
     else if (action === "open-dashboard") openDashboard();
@@ -1326,6 +1333,9 @@
         modePreview.noteMode = target.dataset.mode === 'refined' ? 'refined' : 'raw';
         render();
       }
+    }
+    else if (action === 'campus-print-vector-pdf') {
+      printVectorNotePdf(target.dataset.preview);
     }
     else if (action === 'campus-download-markdown' || action === 'campus-download-pdf') {
       exportSingleNotePdf(target.dataset.preview);
@@ -1853,7 +1863,7 @@
       hiddenRecordingPollTicks = 0;
     }
     pollRecordingTask();
-  }, 1500);
+  }, 1000);
   window.setInterval(function () {
     if (!document.hidden) {
       pollRecordingTask(true);
@@ -1914,7 +1924,6 @@
       }
     });
     window.addEventListener("pagehide", notifyClose);
-    // Safari / WKWebView bfcache restores pages via pageshow without re-running scripts.
     window.addEventListener("pageshow", function (event) {
       if (event && event.persisted) {
         connectStream();

@@ -16,10 +16,7 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Url, WindowEvent};
@@ -32,8 +29,6 @@ const HEALTHZ_INTERVAL: Duration = Duration::from_millis(250);
 struct PanelState {
     child: Mutex<Option<Child>>,
     endpoint: Mutex<Option<(String, String)>>,
-    force_close: AtomicBool,
-    close_prompt_open: AtomicBool,
 }
 
 enum PanelLaunch {
@@ -232,37 +227,12 @@ fn home_dir() -> Option<PathBuf> {
 
 fn app_dir() -> Result<PathBuf, String> {
     // Explicit alternate profile for installed-native acceptance and portable
-    // installs. Never redirect HOME/USERPROFILE.
+    // installs. The default remains unchanged; never redirect HOME/USERPROFILE.
     if let Some(value) = std::env::var_os("PKU_DESKTOP_DATA_DIR") {
         return validate_alternate_app_dir(PathBuf::from(value));
     }
     let home = home_dir().ok_or_else(|| "无法确定用户主目录（HOME / USERPROFILE）。".to_string())?;
-    if cfg!(target_os = "macos") {
-        return Ok(mac_profile(&home));
-    }
-    Ok(home.join("Coton"))
-}
-
-fn mac_profile(home: &Path) -> PathBuf {
-    // Existing relative paths and credentials must keep their original base.
-    let legacy = home.join("Coton");
-    if legacy.is_dir() {
-        legacy
-    } else {
-        home.join("Library/Application Support/Coton")
-    }
-}
-
-fn log_dir() -> Result<PathBuf, String> {
-    if cfg!(target_os = "macos") && std::env::var_os("PKU_DESKTOP_DATA_DIR").is_none() {
-        if let Some(home) = home_dir() {
-            let logs = home.join("Library/Logs/Coton");
-            if fs::create_dir_all(&logs).is_ok() {
-                return Ok(logs);
-            }
-        }
-    }
-    app_dir()
+    Ok(home.join("PKU-All-in-Notion"))
 }
 
 fn validate_alternate_app_dir(path: PathBuf) -> Result<PathBuf, String> {
@@ -275,10 +245,12 @@ fn validate_alternate_app_dir(path: PathBuf) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod profile_path_tests {
     use super::{
-        healthz_matches, mac_profile, rotate_panel_log, validate_alternate_app_dir, PANEL_LOG_LIMIT,
+        cleanup_entries_in_dir, healthz_matches, is_leftover_installer_filename,
+        is_updater_temp_entry_name, validate_alternate_app_dir,
     };
     use std::fs;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     #[test]
     fn alternate_profile_rejects_relative_and_root_paths() {
@@ -305,31 +277,29 @@ mod profile_path_tests {
     }
 
     #[test]
-    fn panel_log_rotates_only_above_limit_and_replaces_previous_backup() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("panel.log");
-        let backup = dir.path().join("panel.log.1");
-        fs::write(&backup, b"old").unwrap();
-        fs::File::create(&log).unwrap().set_len(PANEL_LOG_LIMIT).unwrap();
-        rotate_panel_log(&log);
-        assert_eq!(fs::read(&backup).unwrap(), b"old");
-        fs::File::create(&log).unwrap().set_len(PANEL_LOG_LIMIT + 1).unwrap();
-        rotate_panel_log(&log);
-        assert!(!log.exists());
-        assert_eq!(fs::metadata(&backup).unwrap().len(), PANEL_LOG_LIMIT + 1);
-        super::append_log(&log, "new");
-        assert!(fs::read_to_string(&log).unwrap().contains("new"));
-    }
+    fn installer_cleanup_identifies_and_removes_leftover_installers_only() {
+        assert!(is_leftover_installer_filename("PKU-All-in-One-macos-arm64.dmg"));
+        assert!(is_leftover_installer_filename("PKU All in One_0.1.66_aarch64.dmg"));
+        assert!(is_leftover_installer_filename("PKU-All-in-One-windows-x64-setup.exe"));
+        assert!(is_leftover_installer_filename("PKU All in One_0.1.66_x64-setup.exe"));
+        assert!(is_leftover_installer_filename("PKU All in One.app.tar.gz"));
+        assert!(!is_leftover_installer_filename("lecture-notes.pdf"));
+        assert!(!is_leftover_installer_filename("other-installer.dmg"));
+        assert!(is_updater_temp_entry_name("PKU All in One-updater-abc123"));
+        assert!(is_updater_temp_entry_name("tauri_current_app_123"));
 
-    #[test]
-    fn new_mac_profiles_use_application_support_and_old_profiles_stay_in_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        assert_eq!(mac_profile(home), home.join("Library/Application Support/Coton"));
-        let legacy = home.join("Coton");
-        fs::create_dir(&legacy).unwrap();
-        fs::write(legacy.join(".env"), b"test").unwrap();
-        assert_eq!(mac_profile(home), legacy);
+        let temp_dir = std::env::temp_dir().join(format!("pku-installer-clean-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let dmg = temp_dir.join("PKU-All-in-One-macos-arm64.dmg");
+        let keep = temp_dir.join("homework.pdf");
+        fs::write(&dmg, b"dmg").unwrap();
+        fs::write(&keep, b"pdf").unwrap();
+        let removed = cleanup_entries_in_dir(&temp_dir, is_leftover_installer_filename, Duration::ZERO);
+        assert_eq!(removed, vec![dmg.clone()]);
+        assert!(!dmg.exists());
+        assert!(keep.exists());
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
 
@@ -436,17 +406,6 @@ fn resolve_panel_launch(app: &AppHandle) -> Option<PanelLaunch> {
     resolve_path_pku_sync().map(|path| PanelLaunch::Exe { path })
 }
 
-const PANEL_LOG_LIMIT: u64 = 5 * 1024 * 1024;
-
-fn rotate_panel_log(log_path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(log_path) {
-        if meta.is_file() && meta.len() > PANEL_LOG_LIMIT {
-            // On failure the launcher can still append to the original log.
-            let _ = fs::rename(log_path, log_path.with_file_name("panel.log.1"));
-        }
-    }
-}
-
 fn append_log(log_path: &Path, line: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(file, "{line}");
@@ -506,26 +465,6 @@ fn stop_panel(app: &AppHandle) {
     }
 }
 
-fn panel_is_busy(app: &AppHandle) -> bool {
-    let base = app
-        .try_state::<PanelState>()
-        .and_then(|state| state.endpoint.lock().ok().and_then(|g| g.clone()))
-        .map(|(url, _)| url);
-    let Some(base) = base else {
-        return false;
-    };
-    let url = format!("{base}/api/lifecycle/status");
-    match ureq::get(&url).timeout(Duration::from_millis(350)).call() {
-        Ok(resp) if (200..300).contains(&resp.status()) => resp
-            .into_string()
-            .ok()
-            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
-            .and_then(|v| v.get("busy").and_then(|b| b.as_bool()))
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
 fn healthz_matches(body: &str, instance_id: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .map(|value| value.get("ok").and_then(|v| v.as_bool()) == Some(true)
@@ -553,7 +492,7 @@ fn poll_healthz(instance_id: &str) -> Result<u16, String> {
         std::thread::sleep(HEALTHZ_INTERVAL);
     }
     Err(
-        "本机服务启动超时（约 30 秒）。请查看 Coton 日志目录中的 panel.log，确认 pku-sync 是否已正确安装。"
+        "本机服务启动超时（约 30 秒）。请查看应用目录中的 panel.log，确认 pku-sync 是否已正确安装。"
             .to_string(),
     )
 }
@@ -566,8 +505,141 @@ fn emit_error(app: &AppHandle, message: &str) {
     let _ = app.emit("panel-error", message);
 }
 
-// User downloads and mounted disk images belong to Finder. The launcher
-// never scans Downloads, /Volumes or the system temp directory for installers.
+fn is_leftover_installer_filename(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let is_pku_installer_prefix = lower.starts_with("pku-all-in-one")
+        || lower.starts_with("pku all in one")
+        || lower.starts_with("pku_all_in_one")
+        || lower.starts_with("pku-all-in-notion")
+        || lower.starts_with("pku all in notion")
+        || lower.starts_with("pku_all_in_notion");
+    if !is_pku_installer_prefix {
+        return false;
+    }
+    lower.ends_with(".dmg")
+        || lower.ends_with(".app.tar.gz")
+        || lower.ends_with(".msi")
+        || lower.ends_with(".nsis.zip")
+        || (lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("install") || lower.contains("x64") || lower.contains("arm64")))
+}
+
+fn is_updater_temp_entry_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if is_leftover_installer_filename(&lower) {
+        return true;
+    }
+    let is_pku = lower.contains("pku-all-in-one")
+        || lower.contains("pku all in one")
+        || lower.contains("pku_all_in_one")
+        || lower.contains("pku-all-in-notion")
+        || lower.contains("pku all in notion")
+        || lower.contains("pku_all_in_notion");
+    (is_pku && lower.contains("updater"))
+        || lower.starts_with("tauri_current_app")
+        || lower.starts_with("tauri_updated_app")
+}
+
+fn cleanup_entries_in_dir(dir: &Path, match_fn: fn(&str) -> bool, min_age: Duration) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return removed;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !match_fn(name) {
+            continue;
+        }
+        if !min_age.is_zero() {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if now.duration_since(modified).unwrap_or_default() < min_age {
+                        continue;
+                    }
+                }
+            }
+        }
+        let ok = if path.is_dir() {
+            fs::remove_dir_all(&path).is_ok()
+        } else {
+            fs::remove_file(&path).is_ok()
+        };
+        if ok {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+fn is_running_from_installed_location(exe: &Path, downloads_dir: Option<&Path>) -> bool {
+    if let Some(downloads) = downloads_dir {
+        if exe.starts_with(downloads) {
+            return false;
+        }
+    }
+    let exe_str = exe.to_string_lossy();
+    if cfg!(target_os = "macos") {
+        (exe_str.starts_with("/Applications/") || exe_str.contains("/Applications/"))
+            && !exe_str.starts_with("/Volumes/")
+    } else if cfg!(windows) {
+        let lower = exe_str.to_ascii_lowercase();
+        !lower.contains("\\downloads\\") && !lower.contains("\\temp\\")
+    } else {
+        false
+    }
+}
+
+fn cleanup_leftover_installers(log_path: &Path) {
+    if std::env::var_os("PKU_DESKTOP_SKIP_INSTALLER_CLEANUP").is_some()
+        || std::env::var_os("PKU_DESKTOP_DATA_DIR").is_some()
+    {
+        return;
+    }
+    let mut removed = cleanup_entries_in_dir(
+        &std::env::temp_dir(),
+        is_updater_temp_entry_name,
+        Duration::from_secs(60),
+    );
+    let downloads = home_dir().map(|h| h.join("Downloads"));
+    if let Ok(exe) = std::env::current_exe() {
+        if is_running_from_installed_location(&exe, downloads.as_deref()) {
+            #[cfg(target_os = "macos")]
+            if let Ok(volumes) = fs::read_dir("/Volumes") {
+                for entry in volumes.flatten() {
+                    let vpath = entry.path();
+                    if let Some(vname) = vpath.file_name().and_then(|s| s.to_str()) {
+                        let lower = vname.to_ascii_lowercase();
+                        if lower.starts_with("pku all in one") || lower.starts_with("pku-all-in-one") {
+                            let _ = Command::new("/usr/bin/hdiutil")
+                                .args(["detach", "-quiet"])
+                                .arg(&vpath)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                    }
+                }
+            }
+            if let Some(ref dl) = downloads {
+                removed.extend(cleanup_entries_in_dir(
+                    dl,
+                    is_leftover_installer_filename,
+                    Duration::from_secs(10),
+                ));
+            }
+        }
+    }
+    for path in removed {
+        append_log(
+            log_path,
+            &format!("[launcher] {} 自动清理已安装残留安装包：{}", now_stamp(), path.display()),
+        );
+    }
+}
+
 fn start_panel(app: AppHandle) {
     let app_dir = match app_dir() {
         Ok(dir) => dir,
@@ -585,8 +657,9 @@ fn start_panel(app: AppHandle) {
         return;
     }
 
-    let log_path = log_dir().unwrap_or_else(|_| app_dir.clone()).join("panel.log");
-    rotate_panel_log(&log_path);
+    let log_path = app_dir.join("panel.log");
+    let cleanup_log = log_path.clone();
+    std::thread::spawn(move || cleanup_leftover_installers(&cleanup_log));
     let Some(launch) = resolve_panel_launch(&app) else {
         let msg = "没有找到 pku-sync：应用尚未安装完成。请重新运行安装程序，或在本机开发环境安装 pku-sync 后再试。";
         append_log(
@@ -599,9 +672,6 @@ fn start_panel(app: AppHandle) {
 
     let (prog, extra_args): (PathBuf, Vec<&str>) = match &launch {
         PanelLaunch::Exe { path } => (path.clone(), vec![]),
-        PanelLaunch::Python { path } if cfg!(target_os = "macos") => {
-            (path.clone(), vec!["-I", "-B", "-m", "pku_sync"])
-        },
         PanelLaunch::Python { path } => (path.clone(), vec!["-m", "pku_sync"]),
     };
 
@@ -767,6 +837,7 @@ fn desktop_updater(app: &AppHandle, direct: bool) -> tauri_plugin_updater::Resul
 
 #[cfg(not(debug_assertions))]
 fn check_for_updates(app: AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
     static UPDATE_CHECK_STARTED: AtomicBool = AtomicBool::new(false);
@@ -777,7 +848,7 @@ fn check_for_updates(app: AppHandle) {
     std::thread::spawn(move || {
         // Let the local panel appear before making the update request or showing a prompt.
         std::thread::sleep(Duration::from_secs(3));
-        if let Ok(dir) = log_dir() {
+        if let Ok(dir) = app_dir() {
             append_log(&dir.join("panel.log"), "[updater] checking for updates...");
         }
         let update = match tauri::async_runtime::block_on(async {
@@ -786,7 +857,7 @@ fn check_for_updates(app: AppHandle) {
                 Err(first_error) => {
                     // A stale system proxy must not hide an otherwise reachable
                     // signed update endpoint. Retry over a direct TLS route.
-                    if let Ok(dir) = log_dir() {
+                    if let Ok(dir) = app_dir() {
                         append_log(&dir.join("panel.log"), &format!("[updater] proxied check failed; trying direct: {first_error}"));
                     }
                     desktop_updater(&app, true)?.check().await
@@ -796,13 +867,13 @@ fn check_for_updates(app: AppHandle) {
             Ok(Some(update)) => update,
             Ok(None) => return,
             Err(err) => {
-                if let Ok(dir) = log_dir() {
+                if let Ok(dir) = app_dir() {
                     append_log(&dir.join("panel.log"), &format!("[updater] check failed: {err}"));
                 }
                 return;
             }
         };
-        if let Ok(dir) = log_dir() {
+        if let Ok(dir) = app_dir() {
             append_log(&dir.join("panel.log"), &format!("[updater] update available: {}", update.version));
         }
         let main_window = app.get_webview_window("main");
@@ -812,13 +883,13 @@ fn check_for_updates(app: AppHandle) {
         }
         let mut dialog = app.dialog()
             .message(format!("发现新版本 {}。现在下载并安装吗？安装会中断正在进行的转写或同步，关闭窗口后自动重新打开；请先保存正在编辑的内容。已保存的用户数据会保留。", update.version))
-            .title("Coton 更新")
+            .title("PKU All in One 更新")
             .buttons(MessageDialogButtons::YesNo);
         if let Some(window) = &main_window {
             dialog = dialog.parent(window);
         }
         let accepted = dialog.blocking_show();
-        if let Ok(dir) = log_dir() {
+        if let Ok(dir) = app_dir() {
             let decision = if accepted { "accepted" } else { "declined" };
             append_log(&dir.join("panel.log"), &format!("[updater] user {decision} update {}", update.version));
         }
@@ -827,7 +898,7 @@ fn check_for_updates(app: AppHandle) {
         }
         let progress_window = app.get_webview_window("main");
         if let Some(window) = &progress_window {
-            let _ = window.set_title("Coton · 正在下载更新…");
+            let _ = window.set_title("PKU All in One · 正在下载更新…");
         }
         let mut downloaded = 0_u64;
         let mut last_percent = None;
@@ -837,19 +908,19 @@ fn check_for_updates(app: AppHandle) {
                 if let (Some(total), Some(window)) = (total.filter(|n| *n > 0), &progress_window) {
                     let percent = (downloaded.saturating_mul(100) / total).min(100);
                     if last_percent != Some(percent) {
-                        let _ = window.set_title(&format!("Coton · 下载更新 {percent}%"));
+                        let _ = window.set_title(&format!("PKU All in One · 下载更新 {percent}%"));
                         last_percent = Some(percent);
                     }
                 }
             },
             || {
                 if let Some(window) = &progress_window {
-                    let _ = window.set_title("Coton · 正在验证并安装更新…");
+                    let _ = window.set_title("PKU All in One · 正在验证并安装更新…");
                 }
             },
         ));
         if let Err(first_install_err) = outcome {
-            if let Ok(dir) = log_dir() {
+            if let Ok(dir) = app_dir() {
                 append_log(&dir.join("panel.log"), &format!("[updater] download_and_install failed ({first_install_err}); retrying direct"));
             }
             downloaded = 0;
@@ -862,14 +933,14 @@ fn check_for_updates(app: AppHandle) {
                             if let (Some(total), Some(window)) = (total.filter(|n| *n > 0), &progress_window) {
                                 let percent = (downloaded.saturating_mul(100) / total).min(100);
                                 if last_percent != Some(percent) {
-                                    let _ = window.set_title(&format!("Coton · 下载更新 {percent}%"));
+                                    let _ = window.set_title(&format!("PKU All in One · 下载更新 {percent}%"));
                                     last_percent = Some(percent);
                                 }
                             }
                         },
                         || {
                             if let Some(window) = &progress_window {
-                                let _ = window.set_title("Coton · 正在验证并安装更新…");
+                                let _ = window.set_title("PKU All in One · 正在验证并安装更新…");
                             }
                         },
                     ).await,
@@ -879,7 +950,7 @@ fn check_for_updates(app: AppHandle) {
         }
         if let Err(err) = outcome {
             if let Some(window) = &progress_window {
-                let _ = window.set_title("Coton (Course to Notes)");
+                let _ = window.set_title("PKU All in One");
             }
             // The before-exit hook has already stopped the local panel if
             // Windows failed to launch NSIS. Restore it so this still-running
@@ -891,7 +962,7 @@ fn check_for_updates(app: AppHandle) {
                 let restart_app = app.clone();
                 std::thread::spawn(move || start_panel(restart_app));
             }
-            if let Ok(dir) = log_dir() {
+            if let Ok(dir) = app_dir() {
                 append_log(&dir.join("panel.log"), &format!("[updater] install failed: {err}"));
             }
             let main_window = app.get_webview_window("main");
@@ -901,7 +972,7 @@ fn check_for_updates(app: AppHandle) {
             }
             let mut dialog = app.dialog()
                 .message("更新没有完成。请稍后重试，或从官网下载安装包。")
-                .title("Coton 更新")
+                .title("PKU All in One 更新")
                 .kind(MessageDialogKind::Error);
             if let Some(window) = &main_window {
                 dialog = dialog.parent(window);
@@ -928,8 +999,6 @@ pub fn run() {
         .manage(PanelState {
             child: Mutex::new(None),
             endpoint: Mutex::new(None),
-            force_close: AtomicBool::new(false),
-            close_prompt_open: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![draft_save::save_reviewed_draft])
         .setup(|app| {
@@ -937,56 +1006,13 @@ pub fn run() {
             std::thread::spawn(move || start_panel(handle));
             Ok(())
         })
-        .on_window_event(|window, event| match event {
-            WindowEvent::CloseRequested { api, .. } => {
-                let app_handle = window.app_handle().clone();
-                if let Some(state) = app_handle.try_state::<PanelState>() {
-                    if !state.force_close.load(Ordering::SeqCst) && panel_is_busy(&app_handle) {
-                        api.prevent_close();
-                        if state.close_prompt_open.swap(true, Ordering::SeqCst) {
-                            return;
-                        }
-                        std::thread::spawn(move || {
-                            use tauri_plugin_dialog::{
-                                DialogExt, MessageDialogButtons, MessageDialogKind,
-                            };
-                            let main_window = app_handle.get_webview_window("main");
-                            let mut dialog = app_handle
-                                .dialog()
-                                .message(
-                                    "当前仍有课程整理、同步或组件安装任务正在后台运行。现在关闭将中止任务，确定要退出 Coton 吗？",
-                                )
-                                .title("Coton · 确认退出")
-                                .kind(MessageDialogKind::Warning)
-                                .buttons(MessageDialogButtons::YesNo);
-                            if let Some(win) = &main_window {
-                                dialog = dialog.parent(win);
-                            }
-                            let accepted = dialog.blocking_show();
-                            if let Some(st) = app_handle.try_state::<PanelState>() {
-                                st.close_prompt_open.store(false, Ordering::SeqCst);
-                                if accepted {
-                                    st.force_close.store(true, Ordering::SeqCst);
-                                }
-                            }
-                            if accepted {
-                                stop_panel(&app_handle);
-                                if let Some(win) = main_window {
-                                    let _ = win.close();
-                                } else {
-                                    app_handle.exit(0);
-                                }
-                            }
-                        });
-                        return;
-                    }
-                }
-                stop_panel(&app_handle);
-            }
-            WindowEvent::Destroyed => {
+        .on_window_event(|window, event| {
+            if matches!(
+                event,
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+            ) {
                 stop_panel(window.app_handle());
             }
-            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

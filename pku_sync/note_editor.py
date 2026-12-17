@@ -121,12 +121,16 @@ def fingerprint(value) -> str:
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+from .storage_paths import win_long_path
+
+
 def write_json(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + f".{uuid4().hex}.tmp")
+    safe_target = win_long_path(path)
+    safe_target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = win_long_path(path.with_name(path.name + f".{uuid4().hex[:8]}.tmp"))
     try:
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), "utf-8")
-        temporary.replace(path)
+        temporary.replace(safe_target)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -211,7 +215,7 @@ def _response(raw: str) -> dict:
 
 
 def _read_request(cache_dir, key):
-    path = cache_dir / f"{key}.json"
+    path = win_long_path(cache_dir / f"{key}.json")
     try:
         record = json.loads(path.read_text("utf-8"))
     except FileNotFoundError:
@@ -538,11 +542,12 @@ def write_notes(transcript, target, settings, title, *, ask, window_seconds=480,
                                    and not uncertainties,
                "uncertainties": uncertainties,
                "assessment": "model-review-not-independent-proof"})
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + f".{uuid4().hex}.tmp")
+    safe_target = win_long_path(target)
+    safe_target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = win_long_path(target.with_name(target.name + f".{uuid4().hex[:8]}.tmp"))
     try:
         temporary.write_text(body, "utf-8")
-        temporary.replace(target)
+        temporary.replace(safe_target)
     finally:
         temporary.unlink(missing_ok=True)
     return target

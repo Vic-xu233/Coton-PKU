@@ -120,9 +120,11 @@ def submit_decision(token: str, decision: str) -> dict[str, Any]:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    safe_target = (path)
+    from .storage_paths import win_long_path
+
+    safe_target = win_long_path(path)
     safe_target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = (path.with_name(path.name + ".tmp"))
+    tmp = win_long_path(path.with_name(path.name + ".tmp"))
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), "utf-8")
         tmp.replace(safe_target)
@@ -131,7 +133,9 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def load_verify_receipt(keyframe_directory: Path) -> dict[str, Any] | None:
-    path = (Path(keyframe_directory) / VERIFY_FILENAME)
+    from .storage_paths import win_long_path
+
+    path = win_long_path(Path(keyframe_directory) / VERIFY_FILENAME)
     if not path.is_file():
         return None
     try:

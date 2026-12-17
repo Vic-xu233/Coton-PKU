@@ -1,6 +1,0 @@
-# Ensure Unix shell scripts and macOS helpers always use LF line endings,
-# even when edited or pushed from Windows.
-*.sh text eol=lf
-*.command text eol=lf
-desktop/scripts/macos-tools/* text eol=lf
-.github/workflows/*.yml text eol=lf

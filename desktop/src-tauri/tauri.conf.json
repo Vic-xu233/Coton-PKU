@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Coton",
+  "productName": "PKU All in One",
   "version": "2.0.0",
-  "identifier": "io.github.coton-notes.app",
+  "identifier": "io.github.pku-all-in-one.app",
   "build": {
     "frontendDist": "../src",
     "beforeDevCommand": "npm run stage-sidecar:dev",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Coton (Course to Notes)",
+        "title": "PKU All in One",
         "width": 1100,
         "height": 760,
         "minWidth": 800,
@@ -55,7 +55,7 @@
     },
     "createUpdaterArtifacts": true,
     "macOS": {
-      "minimumSystemVersion": "13.0",
+      "minimumSystemVersion": "12.0",
       "signingIdentity": "-",
       "dmg": {
         "windowSize": {

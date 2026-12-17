@@ -208,13 +208,14 @@ def test_work_manager_routes_default_processing_to_memory_stream_and_optin_to_do
     assert url.endswith("/note-preview")
 
 
-def test_desktop_startup_preserves_user_installers():
-    """User downloads and mounted images must stay under Finder control."""
+def test_desktop_startup_cleans_downloaded_installers():
+    """Tauri desktop shell must include leftover installer and updater temp cleanup logic and unit tests."""
     lib_rs = (ROOT / "desktop/src-tauri/src/lib.rs").read_text("utf-8")
-    assert 'join("Downloads")' not in lib_rs
-    assert "hdiutil" not in lib_rs and "cleanup_leftover_installers" not in lib_rs
-    assert "Library/Application Support/Coton" in lib_rs
-    assert "Library/Logs/Coton" in lib_rs
+    assert "fn is_leftover_installer_filename(" in lib_rs
+    assert "fn is_updater_temp_entry_name(" in lib_rs
+    assert "fn cleanup_entries_in_dir(" in lib_rs
+    for ext in (".dmg", ".exe", ".msi", ".app.tar.gz"):
+        assert ext in lib_rs
 
 
 def test_macos_packaging_workflow_matches_tauri_product_name():

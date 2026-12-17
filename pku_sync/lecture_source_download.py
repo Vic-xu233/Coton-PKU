@@ -386,10 +386,12 @@ def _cached_inferred(base: Path, binding: str, budget: int) -> Path | None:
 
 
 def _save_inferred_receipt(base: Path, typed: Path, binding: str):
+    from .storage_paths import win_long_path
+
     receipt = {"schema": 1, "source_sha256": binding, "suffix": typed.suffix.lower(),
                "bytes": typed.stat().st_size, "sha256": hashlib.sha256(typed.read_bytes()).hexdigest()}
-    target = (base.with_name(base.name + ".source.json"))
-    temporary = (base.with_name(base.name + ".source.json.tmp"))
+    target = win_long_path(base.with_name(base.name + ".source.json"))
+    temporary = win_long_path(base.with_name(base.name + ".source.json.tmp"))
     try:
         temporary.write_text(json.dumps(receipt, sort_keys=True), "utf-8")
         temporary.replace(target)
@@ -444,9 +446,11 @@ def _keyframe_candidate_attachments(job: RecordingJob, recording_key: str) -> li
 
 
 def _atomic_json(path: Path, value) -> None:
-    safe_target = (path)
+    from .storage_paths import win_long_path
+
+    safe_target = win_long_path(path)
     safe_target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = (path.with_name(path.name + ".tmp"))
+    temporary = win_long_path(path.with_name(path.name + ".tmp"))
     try:
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), "utf-8")
         temporary.replace(safe_target)

@@ -182,14 +182,10 @@ def recording_stage(job: RecordingJob) -> tuple[str, str]:
 
 
 def _resolve_job_media(client: httpx.Client, job: RecordingJob) -> str | None:
-    from .auth import CampusLoginRejected
-
     try:
         try:
             resolve_media(client, job.recording)
             needs_refresh = not job.recording.media_url
-        except CampusLoginRejected:
-            raise
         except Exception:
             needs_refresh = True
         if needs_refresh:
@@ -211,8 +207,6 @@ def _resolve_job_media(client: httpx.Client, job: RecordingJob) -> str | None:
             job.recording.m3u8_url = ""
             job.recording.unavailable_reason = ""
             resolve_media(client, job.recording)
-    except CampusLoginRejected:
-        raise
     except Exception as exc:
         return f"无法解析录像播放地址，请检查教学网连接后重试（resolve failed: {type(exc).__name__}）"
     return None
@@ -243,9 +237,6 @@ def download_job(client: httpx.Client, job: RecordingJob, progress=None) -> Down
         try:
             resolve_media(client, job.recording)
         except Exception as exc:
-            from .auth import CampusLoginRejected
-            if isinstance(exc, CampusLoginRejected):
-                raise
             return DownloadResult(
                 path=None,
                 error=f"录像播放地址已过期且重新获取失败，请检查教学网连接后重试（resolve failed: {type(exc).__name__}）",
@@ -274,9 +265,6 @@ def _open_job_memory_stream(client: httpx.Client, job: RecordingJob, progress=No
         try:
             resolve_media(client, job.recording)
         except Exception as exc:
-            from .auth import CampusLoginRejected
-            if isinstance(exc, CampusLoginRejected):
-                raise
             return None, DownloadResult(
                 path=None,
                 error=f"录像播放地址已过期且重新获取失败，请检查教学网连接后重试（resolve failed: {type(exc).__name__}）",
@@ -590,6 +578,8 @@ def process_job(job: RecordingJob, settings, *, include_keyframes: bool = True, 
                         source_context.append(glossary_source)
                 except Exception:
                     pass
+            if stage:
+                stage("生成课堂笔记")
             notes = write_notes(
                 transcript,
                 keyframes,

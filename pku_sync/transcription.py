@@ -932,6 +932,20 @@ def cleanup_stale_audio() -> None:
                         pass
                     else:
                         continue
+                elif os.name == "nt":
+                    try:
+                        import ctypes
+
+                        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                        if handle:
+                            try:
+                                code = ctypes.c_ulong()
+                                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259:
+                                    continue
+                            finally:
+                                ctypes.windll.kernel32.CloseHandle(handle)
+                    except Exception:
+                        continue
             for file in files:
                 file.unlink()
             directory.rmdir()

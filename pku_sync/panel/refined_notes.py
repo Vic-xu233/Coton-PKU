@@ -9,8 +9,10 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import secrets
+import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -1288,10 +1290,14 @@ def _build_bounded_refine_user_json(
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    from ..storage_paths import win_long_path
+
+    safe_target = win_long_path(path)
+    safe_target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = win_long_path(path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp"))
     try:
         tmp.write_text(content, encoding="utf-8")
-        tmp.replace(path)
+        tmp.replace(safe_target)
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
@@ -1550,18 +1556,23 @@ def generate_refined_lecture_note(
     except Exception:
         pass
 
-    try:
-        from .note_images import build_note_visual_sections, prune_unreferenced_keyframes
+    if os.environ.get("PKU_PRUNE_KEYFRAMES", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        try:
+            from .note_images import build_note_visual_sections, prune_unreferenced_keyframes
 
-        current_raw = (job.directory / "notes.md").read_text("utf-8")
-        if current_raw.strip() == cleaned_raw:
-            sections = build_note_visual_sections(job, course_id, recording_id, current_raw)
-            prune_unreferenced_keyframes(
-                job, sections, current_raw, course_id=course_id, recording_id=recording_id,
-                candidates=[*merged_visuals, *slide_visual_ocr],
-            )
-    except Exception:
-        logger.warning("Could not compact keyframes for %s", recording_id, exc_info=True)
+            current_raw = (job.directory / "notes.md").read_text("utf-8")
+            if current_raw.strip() == cleaned_raw:
+                sections = build_note_visual_sections(job, course_id, recording_id, current_raw)
+                prune_unreferenced_keyframes(
+                    job,
+                    sections,
+                    current_raw,
+                    course_id=course_id,
+                    recording_id=recording_id,
+                    candidates=[*merged_visuals, *slide_visual_ocr],
+                )
+        except Exception:
+            logger.warning("Could not compact keyframes for %s", recording_id, exc_info=True)
 
     return {
         "ok": True,

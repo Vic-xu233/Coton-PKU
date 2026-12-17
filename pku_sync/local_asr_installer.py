@@ -11,7 +11,6 @@ Designed for zero-friction distribution:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 import importlib
 import importlib.util
@@ -26,7 +25,6 @@ import threading
 import time
 from typing import Any
 
-from . import mac_whisper
 from .envfile import write_env_values
 from .notion_login import env_file_path
 from .whisper_runtime import detect_cuda_runtime, ensure_cuda_dll_paths
@@ -36,17 +34,9 @@ logger = logging.getLogger(__name__)
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 CPU_PACKAGES: tuple[str, ...] = (
-    (
-        "faster-whisper>=1.1",
-        "ctranslate2>=4.4",
-        "onnxruntime>=1.18",
-    )
-    if sys.platform == "darwin"
-    else (
-        "faster-whisper==1.2.1",
-        "ctranslate2==4.4.0",
-        "onnxruntime==1.20.1",
-    )
+    "faster-whisper==1.2.1",
+    "ctranslate2==4.4.0",
+    "onnxruntime==1.20.1",
 )
 
 CUDA12_PACKAGES: tuple[str, ...] = (
@@ -194,10 +184,7 @@ def inspect_local_asr() -> dict[str, Any]:
     gpu = probe_nvidia_gpu()
     fw_installed = importlib.util.find_spec("faster_whisper") is not None
     ct2_installed = importlib.util.find_spec("ctranslate2") is not None
-    base = mac_whisper.root()
-    if base is not None:
-        fw_installed = ct2_installed = mac_whisper.installed(base)
-    cuda_rt = detect_cuda_runtime() if ct2_installed and base is None else {
+    cuda_rt = detect_cuda_runtime() if ct2_installed else {
         "cuda_device_count": 0,
         "ctranslate2_version": "",
         "has_cublas": False,
@@ -225,12 +212,6 @@ def inspect_local_asr() -> dict[str, Any]:
             f"检测到 {gpu['gpu_name']}，但当前显卡驱动仅支持到 CUDA {gpu['driver_cuda_version']}（需 ≥ 12.0）。"
             "建议先更新 NVIDIA 显卡驱动再安装 GPU 版，或先安装轻量 CPU 版。"
         )
-    elif sys.platform == "darwin":
-        recommended_variant = "cpu"
-        summary = (
-            "当前为 macOS 环境（无 NVIDIA CUDA 显卡），可安装 CPU 版 Faster-Whisper（约 120 MB），"
-            "或直接使用阿里云百炼 3.1 ASR（约 ¥0.08/小时，速度更快）。"
-        )
     else:
         recommended_variant = "cpu"
         summary = (
@@ -238,13 +219,15 @@ def inspect_local_asr() -> dict[str, Any]:
             "或直接使用阿里云百炼 3.1 ASR（约 ¥0.08/小时，速度更快）。"
         )
 
+    from .storage_paths import whisper_cache_dir
+
     return {
         "ok": True,
         "gpu": gpu,
         "faster_whisper_installed": fw_installed,
-        "managed_directory": str(base) if base is not None else "",
         "ctranslate2_installed": ct2_installed,
         "cuda_ready": cuda_ready,
+        "model_cache_dir": str(whisper_cache_dir()),
         "cuda_runtime": {
             "cuda_device_count": int(cuda_rt.get("cuda_device_count") or 0),
             "ctranslate2_version": str(cuda_rt.get("ctranslate2_version") or ""),
@@ -278,7 +261,7 @@ def _build_pip_install_cmd(packages: tuple[str, ...], mirror: str) -> list[str]:
 
     uv_bin = _find_uv_binary()
     if uv_bin:
-        cmd = [uv_bin, "pip", "install", "--python", sys.executable]
+        cmd = [uv_bin, "pip", "install", "--no-cache", "--python", sys.executable]
         if index_url:
             cmd.extend(["--index-url", index_url])
         cmd.extend(packages)
@@ -365,9 +348,6 @@ def start_local_asr_install(
     settings: object | None = None,
 ) -> dict[str, Any]:
     clean_variant = "cuda" if str(variant or "").strip().lower() == "cuda" else "cpu"
-    base = mac_whisper.root()
-    if base is not None:
-        clean_variant = "cpu"
     clean_mirror = str(mirror or "official").strip().lower()
     if clean_mirror not in MIRROR_PRESETS:
         clean_mirror = "official"
@@ -393,46 +373,51 @@ def start_local_asr_install(
 
     def _worker() -> None:
         packages = CUDA12_PACKAGES if clean_variant == "cuda" else CPU_PACKAGES
+        cmd = _build_pip_install_cmd(packages, clean_mirror)
         preset = MIRROR_PRESETS[clean_mirror]
         had_ct2_before = "ctranslate2" in sys.modules
         _append_log(f"使用网络源：{preset['label']}", stage="正在解析并下载依赖包…", percent=12)
 
+        from .storage_paths import app_temp_dir
+
+        local_tmp = str(app_temp_dir(getattr(settings, "data_dir", None) if settings is not None else None))
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PIP_PROGRESS_BAR"] = "off"
+        env["PIP_NO_CACHE_DIR"] = "1"
+        env["PIP_CACHE_DIR"] = local_tmp
+        env["UV_CACHE_DIR"] = local_tmp
+        env["TMP"] = local_tmp
+        env["TEMP"] = local_tmp
+        env["TMPDIR"] = local_tmp
 
         try:
-            with (mac_whisper.installation(base) if base is not None else nullcontext()) as stage:
-                if stage is not None:
-                    cmd = mac_whisper.install_command(stage, preset["index_url"], packages)
-                else:
-                    cmd = _build_pip_install_cmd(packages, clean_mirror)
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    creationflags=_CREATE_NO_WINDOW,
-                    env=env,
-                )
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    text = raw_line.decode("utf-8", errors="ignore").strip()
-                    if not text:
-                        continue
-                    low = text.lower()
-                    next_stage = None
-                    next_pct = None
-                    if "collecting" in low or "resolved" in low or "downloading" in low:
-                        next_stage = "正在下载 Faster-Whisper 与运行库…"
-                        next_pct = min(72, _JOB.percent + 4)
-                    elif "installing" in low or "installed" in low or "unpacked" in low:
-                        next_stage = "正在解压并安装到本地环境…"
-                        next_pct = min(88, max(75, _JOB.percent + 4))
-                    _append_log(text, stage=next_stage, percent=next_pct)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=_CREATE_NO_WINDOW,
+                env=env,
+            )
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                text = raw_line.decode("utf-8", errors="ignore").strip()
+                if not text:
+                    continue
+                low = text.lower()
+                next_stage = None
+                next_pct = None
+                if "collecting" in low or "resolved" in low or "downloading" in low:
+                    next_stage = "正在下载 Faster-Whisper 与运行库…"
+                    next_pct = min(72, _JOB.percent + 4)
+                elif "installing" in low or "installed" in low or "unpacked" in low:
+                    next_stage = "正在解压并安装到本地环境…"
+                    next_pct = min(88, max(75, _JOB.percent + 4))
+                _append_log(text, stage=next_stage, percent=next_pct)
 
-                rc = proc.wait()
-                if rc != 0:
-                    raise RuntimeError(f"依赖安装命令退出码 {rc}，请检查网络或切换镜像源后重试。")
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"依赖安装命令退出码 {rc}，请检查网络或切换镜像源后重试。")
 
             # Save HF_ENDPOINT preference for subsequent model weight download
             hf_ep = preset["hf_endpoint"]
@@ -446,16 +431,11 @@ def start_local_asr_install(
                 except OSError:
                     pass
 
-            _append_log("正在校验本地语音识别组件…", stage="正在校验安装结果…", percent=92)
+            _append_log("正在刷新 DLL 搜索路径并校验运行时…", stage="正在校验安装结果…", percent=92)
             importlib.invalidate_caches()
             ensure_cuda_dll_paths()
             insp = inspect_local_asr()
             needs_restart = bool(had_ct2_before and clean_variant == "cuda" and not insp["cuda_ready"])
-
-            if base is not None:
-                needs_restart = had_ct2_before or "faster_whisper" in sys.modules
-                if not insp["faster_whisper_installed"]:
-                    raise RuntimeError("Whisper 安装校验失败，请重新安装。")
 
             with _JOB_LOCK:
                 _JOB.status = "done"
@@ -474,8 +454,7 @@ def start_local_asr_install(
                     else:
                         _JOB.message = "包已安装完成，但暂未检测到可用 CUDA 设备，已自动保留 CPU 回退模式。"
                 else:
-                    _JOB.message = ("本地 Whisper 已更新，请重新启动 Coton 后使用。" if needs_restart
-                                    else "CPU 版 Faster-Whisper 安装完成，可直接使用本机离线转写。")
+                    _JOB.message = "CPU 版 Faster-Whisper 安装完成，可直接使用本机离线转写。"
         except Exception as exc:
             logger.warning("local_asr install failed: %s", exc)
             with _JOB_LOCK:
@@ -488,7 +467,7 @@ def start_local_asr_install(
     return get_install_status()
 
 
-def start_local_asr_uninstall(*, remove_models: bool = False) -> dict[str, Any]:
+def start_local_asr_uninstall(*, remove_models: bool = False, settings: object | None = None) -> dict[str, Any]:
     with _JOB_LOCK:
         if _JOB.status == "running":
             raise RuntimeError("当前已有本地 Whisper 安装/卸载任务正在执行，请稍候完成。")
@@ -504,20 +483,8 @@ def start_local_asr_uninstall(*, remove_models: bool = False) -> dict[str, Any]:
         _JOB.finished_at = 0.0
 
     def _worker() -> None:
+        cmd = _build_pip_uninstall_cmd(UNINSTALL_PACKAGES)
         try:
-            base = mac_whisper.root()
-            if base is not None:
-                mac_whisper.uninstall(base, remove_models=remove_models)
-                with _JOB_LOCK:
-                    _JOB.status = "done"
-                    _JOB.percent = 100
-                    _JOB.stage = "卸载完成"
-                    _JOB.message = ("已卸载 Coton 专用的 Whisper 组件和下载的模型。" if remove_models
-                                    else "已卸载 Whisper 组件，已保留下载的模型。")
-                    _JOB.needs_restart = "faster_whisper" in sys.modules
-                    _JOB.finished_at = time.time()
-                return
-            cmd = _build_pip_uninstall_cmd(UNINSTALL_PACKAGES)
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -530,12 +497,25 @@ def start_local_asr_uninstall(*, remove_models: bool = False) -> dict[str, Any]:
                 if text:
                     _append_log(text, percent=min(85, _JOB.percent + 8))
             rc = proc.wait()
+            removed_models = False
+            if rc == 0 and remove_models:
+                from .storage_paths import resolve_data_root
+
+                models_dir = resolve_data_root(getattr(settings, "data_dir", None) if settings is not None else None) / "models" / "huggingface"
+                if models_dir.is_dir() and not models_dir.is_symlink():
+                    _append_log(f"正在清理本地 Whisper 模型缓存：{models_dir}", stage="正在清理模型权重…", percent=92)
+                    shutil.rmtree(models_dir, ignore_errors=True)
+                    removed_models = True
             importlib.invalidate_caches()
             with _JOB_LOCK:
                 _JOB.status = "done" if rc == 0 else "error"
                 _JOB.percent = 100 if rc == 0 else _JOB.percent
                 _JOB.stage = "卸载完成" if rc == 0 else "卸载失败"
-                _JOB.message = "已卸载本地 Whisper 及 CUDA 运行库。" if rc == 0 else f"卸载返回退出码 {rc}。"
+                _JOB.message = (
+                    ("已卸载本地 Whisper、CUDA 运行库并清理模型权重。" if removed_models else "已卸载本地 Whisper 及 CUDA 运行库。")
+                    if rc == 0
+                    else f"卸载返回退出码 {rc}。"
+                )
                 _JOB.finished_at = time.time()
         except Exception as exc:
             with _JOB_LOCK:

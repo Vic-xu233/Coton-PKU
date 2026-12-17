@@ -10,6 +10,7 @@ from pathlib import Path
 from .knowledge_notes import (LEGACY_SYSTEM as LEGACY_UNIT_SYSTEM, PREVIOUS_EDITING_RULES, EDITING_RULES,
                               source_span, unit_payload, timed_unit_markdown)
 from .note_editor import fingerprint, report_path, write_json
+from .storage_paths import win_long_path
 from .ai_provider import LLM_REQUEST_MAX_BYTES, llm_request_body_size
 
 LEGACY_POLICY = "source-positioned-knowledge-notes-v1"
@@ -201,7 +202,7 @@ def _read(cache, key):
             or any(c not in "0123456789abcdef" for c in key)):
         raise RuntimeError("本地知识点笔记保存身份无效，原文件保留；请点击「重新生成笔记」。")
     try:
-        row = json.loads((cache / (key + ".json")).read_text("utf-8"))
+        row = json.loads(win_long_path(cache / (key + ".json")).read_text("utf-8"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -709,7 +710,7 @@ def _resolved(cache, primary_key, resolved_key, stage, validate, repair_validate
 def saved_sections(target: Path, transcript=None, sources=None):
     """Reconstruct exact saved bytes and trusted source intervals for pictures."""
     try:
-        report = json.loads(report_path(target).read_text("utf-8"))
+        report = json.loads(win_long_path(report_path(target)).read_text("utf-8"))
         policy = report["policy"]
         if (not isinstance(policy, str) or policy not in POLICIES or report["status"] != "organized"
                 or report["assessment"] != "organization-not-content-certification"
@@ -798,7 +799,7 @@ def saved_sections(target: Path, transcript=None, sources=None):
 
 def record_issues(target, transcript, sources=None):
     try:
-        if target.read_text("utf-8") != saved_sections(target, transcript, sources)[0]:
+        if win_long_path(target).read_text("utf-8") != saved_sections(target, transcript, sources)[0]:
             raise RuntimeError("saved body changed")
     except (OSError, RuntimeError, ValueError):
         return ["本地知识点笔记的来源或保存记录不完整（可能曾被手动修改或中断），原文件保留；请点击「重新整理」生成最新笔记。"]
@@ -813,8 +814,8 @@ def _ordered_sections(units, records):
 
 def selected_policy(target, policy=None):
     """Keep unfinished legacy paid work on its original request protocol."""
-    old_cache = target.parent / ".notes-parts" / LEGACY_POLICY
-    new_cache = target.parent / ".notes-parts" / POLICY
+    old_cache = win_long_path(target.parent / ".notes-parts" / LEGACY_POLICY)
+    new_cache = win_long_path(target.parent / ".notes-parts" / POLICY)
     return policy or (LEGACY_POLICY if old_cache.exists() and any(old_cache.glob("*.json"))
                      and not any(new_cache.glob("*.json")) else POLICY)
 
