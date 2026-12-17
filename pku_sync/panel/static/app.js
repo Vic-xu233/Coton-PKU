@@ -10,6 +10,7 @@
   var qrPollTimer = null;
   var qrPollInFlight = false;
   var localAsrPollTimer = null;
+  var slideVerifyCountdownTimer = null;
   var notionParentsRead = null;
   var notionParentsEpoch = 0;
   var accountQuotaEpoch = 0;
@@ -90,7 +91,7 @@
       error: null
     },
     view: "dashboard",
-    campus: { courses: [], course: null, courseCache: {}, courseId: "", loading: false, error: "", configured: false, cookieKeyMissing: false, persistMode: "", home: null, parents: [], parentId: "", catalogAutoStarted: false, parentError: "", query: "", termFilter: "", category: "all", dateQuery: "", materialQuery: "", demoConnection: false, submission: { selectedId: "", draft: null, error: "", form: { submission_mode: "zip", notion_url: "", archive_name: "", code_filename: "", attachments: [] } } },
+    campus: { courses: [], course: null, courseCache: {}, courseId: "", loading: false, error: "", configured: false, username: "", newestTerm: "", syncMismatchReason: "", sessionExpired: false, sessionStatus: "", sessionChecking: false, cookieKeyMissing: false, persistMode: "", home: null, parents: [], parentId: "", catalogAutoStarted: false, parentError: "", query: "", termFilter: "", category: "all", dateQuery: "", materialQuery: "", demoConnection: false, submission: { selectedId: "", draft: null, error: "", form: { submission_mode: "zip", notion_url: "", archive_name: "", code_filename: "", attachments: [] } } },
     recordings: { configured: false, editingCredentials: false, loading: false, syncPending: false, backgroundPending: false, background: { state: "idle" }, batch: { state: "idle" }, error: "", task: { state: "idle" }, taskCourseId: "", noteStrategyByKey: {}, directOss: true },
     qrLogin: { mode: "qr", qrId: "", imageUrl: "", status: "idle", message: "", expiresAt: 0, polling: false },
     localAsr: { loading: false, loaded: false, inspection: null, job: null, installerOpen: false, mirror: "official", variant: "cuda", error: "" },
@@ -389,6 +390,31 @@
       if (foreground.course_id) state.recordings.taskCourseId = foreground.course_id;
       state.recordings.background = result.body.background_sync || { state: "idle" };
       state.recordings.batch = result.body.batch_organize || { state: "idle" };
+      var previousPrompt = state.recordings.slideVerifyPrompt || null;
+      var nextPrompt = result.body.slide_verify_prompt || null;
+      state.recordings.slideVerifyPrompt = nextPrompt;
+      var promptChanged = (previousPrompt ? previousPrompt.token : "") !== (nextPrompt ? nextPrompt.token : "");
+      if (nextPrompt && !slideVerifyCountdownTimer) {
+        slideVerifyCountdownTimer = window.setInterval(function () {
+          var p = state.recordings.slideVerifyPrompt;
+          if (!p || !p.deadline_epoch) {
+            window.clearInterval(slideVerifyCountdownTimer);
+            slideVerifyCountdownTimer = null;
+            return;
+          }
+          var rem = Math.max(0, Math.ceil(p.deadline_epoch - Date.now() / 1000));
+          document.querySelectorAll("[data-slide-verify-countdown]").forEach(function (el) {
+            el.textContent = String(rem);
+          });
+          if (rem <= 0) {
+            window.clearInterval(slideVerifyCountdownTimer);
+            slideVerifyCountdownTimer = null;
+          }
+        }, 250);
+      } else if (!nextPrompt && slideVerifyCountdownTimer) {
+        window.clearInterval(slideVerifyCountdownTimer);
+        slideVerifyCountdownTimer = null;
+      }
       var batchChanged = JSON.stringify(previousBatch) !== JSON.stringify(state.recordings.batch);
       var backgroundChanged = JSON.stringify(previousBackground) !== JSON.stringify(state.recordings.background);
       var completedCourseIds = (backgroundChanged ? (state.recordings.background.course_results || []) : []).filter(function (row) {
@@ -411,12 +437,16 @@
       );
       var didFullRender = false;
       // Terminal feedback must be visible before ancillary cache/quota reads.
-      if (batchNeedsRender || backgroundNeedsRender || previous.state !== foreground.state) {
+      if (batchNeedsRender || backgroundNeedsRender || promptChanged || previous.state !== foreground.state) {
         render();
         didFullRender = true;
       }
       if (previous.state === "running" && foreground.state === "failed") {
         var fgErr = campusReadError(foreground.error || "");
+        if (/已过期|失效|重新扫码|登录被拒绝|cookie/i.test(fgErr)) {
+          state.campus.sessionExpired = true;
+          state.campus.sessionStatus = "expired";
+        }
         showToast(fgErr || "整理未完成，请查看错误详情。");
       }
       if (previousBatch.state === "running" && (state.recordings.batch.state === "failed" || state.recordings.batch.state === "partial")) {
@@ -714,6 +744,35 @@
     });
   }
 
+  function exportTermNotesPdf(termKey) {
+    var cleanTerm = String(termKey || "").trim();
+    if (!cleanTerm) return exportBatchNotesPdf("");
+    var defaultName = (cleanTerm + "-笔记.zip").replace(/[/\\:*?"<>|\r\n]+/g, "-");
+    showToast("正在导出学期笔记包（" + defaultName + "）…");
+    var endpoint = "/api/campus/export-notes-zip?term=" + encodeURIComponent(cleanTerm);
+    return fetch(endpoint, { cache: "no-store" }).then(function (response) {
+      if (!response.ok) {
+        return response.json().catch(function () { return {}; }).then(function (body) {
+          throw new Error((body && body.detail) || "该学期当前暂无可导出的课程笔记。");
+        });
+      }
+      return response.blob().then(function (blob) {
+        var downloadUrl = URL.createObjectURL(blob);
+        var link = document.createElement("a");
+        link.href = downloadUrl;
+        link.download = defaultName;
+        document.body.appendChild(link);
+        try { link.click(); } finally {
+          link.remove();
+          setTimeout(function () { URL.revokeObjectURL(downloadUrl); }, 1000);
+        }
+        showToast("已导出学期 PDF 笔记包（" + defaultName + "）");
+      });
+    }).catch(function (err) {
+      showToast((err && err.message) || "导出学期 PDF 笔记包失败。");
+    });
+  }
+
 
   function deleteOneLocalRecording(recordingId) {
     if (!recordingId) return Promise.resolve();
@@ -985,10 +1044,71 @@
       state.campus.configured = Boolean(body.campus_configured) || Boolean(state.recordings.configured);
     }
     state.campus.demoConnection = Boolean(body.demo_connection);
+    state.campus.username = String(body.campus_username || state.campus.username || "");
+    state.campus.newestTerm = String(body.newest_term || "");
+    state.campus.syncMismatchReason = String(body.sync_mismatch_reason || "");
     state.campus.staleCourses = Array.isArray(body.stale_courses) ? body.stale_courses : [];
     state.campus.catalogOutOfSync = Object.prototype.hasOwnProperty.call(body, 'catalog_out_of_sync')
       ? Boolean(body.catalog_out_of_sync)
       : state.campus.courses.some(function (c) { return Boolean(c.read_only); });
+    if (state.campus.termFilter && state.campus.termFilter !== "all") {
+      var validTerms = {};
+      (state.campus.courses || []).forEach(function (c) {
+        var tk = extractCourseTermKey(c);
+        if (tk) validTerms[tk] = true;
+      });
+      if (!validTerms[state.campus.termFilter]) {
+        state.campus.termFilter = "";
+      }
+    }
+  }
+
+  function extractCourseTermKey(course) {
+    if (!course) return "";
+    if (course.term_key) return String(course.term_key).trim();
+    var t = String(course.term || "").trim();
+    if (t) {
+      var m1 = t.match(/(\d{2}-\d{2}学年第[123]学期)/);
+      return m1 ? m1[1] : t;
+    }
+    var title = String(course.title || "");
+    var m2 = title.match(/\((\d{2}-\d{2}学年第[123]学期)[^()]*\)$/);
+    return m2 ? m2[1] : "";
+  }
+
+  function shortTermLabel(termKey) {
+    return String(termKey || "").replace("学年", "");
+  }
+
+  function checkCampusSession(force, notify) {
+    if (!state.campus.configured || state.campus.sessionChecking) return Promise.resolve();
+    var epoch = accountQuotaEpoch;
+    state.campus.sessionChecking = true;
+    var url = "/api/campus/session-check" + (force ? "?force=1" : "");
+    return requestJson(url).then(function (result) {
+      if (epoch !== accountQuotaEpoch) return;
+      state.campus.sessionChecking = false;
+      if (!result.ok || !result.body) {
+        if (notify) showToast("无法连接到教学网，请稍后重试。");
+        return;
+      }
+      var nextExpired = Boolean(result.body.expired);
+      var nextStatus = String(result.body.status || "");
+      var changed = (state.campus.sessionExpired !== nextExpired) || (state.campus.sessionStatus !== nextStatus);
+      state.campus.sessionExpired = nextExpired;
+      state.campus.sessionStatus = nextStatus;
+      if (changed || notify) render();
+      if (notify) {
+        if (nextExpired) showToast("当前教学网 Cookie / 扫码会话已过期，请点击「立即扫码续期」。");
+        else if (nextStatus === "valid") showToast("教学网会话有效，连接正常。");
+        else showToast("暂未连上教学网（可能离线或网络超时），本地已整理笔记可正常查阅。");
+      }
+    }).catch(function () {
+      if (epoch === accountQuotaEpoch) {
+        state.campus.sessionChecking = false;
+        if (notify) showToast("检测教学网会话失败，请稍后重试。");
+      }
+    });
   }
 
   function pruneSingleStaleCourse(courseId, title, notesCount) {
@@ -1635,40 +1755,109 @@
 
   function campusDashboardScreen() {
     var query = state.campus.query.trim().toLowerCase();
-    var visible = state.campus.courses.filter(function (course) {
-      return !query || (course.title + " " + course.code + " " + course.term + " " + course.id).toLowerCase().includes(query);
+    var allCourses = state.campus.courses || [];
+    var termCounts = {};
+    allCourses.forEach(function (c) {
+      var tk = extractCourseTermKey(c);
+      if (tk) termCounts[tk] = (termCounts[tk] || 0) + 1;
+    });
+    var termsDesc = Object.keys(termCounts).sort(function (a, b) { return b.localeCompare(a); });
+    var newestTerm = state.campus.newestTerm || termsDesc[0] || "";
+    var hasMultiTerms = termsDesc.length >= 2;
+    var activeTerm = hasMultiTerms ? (state.campus.termFilter || newestTerm) : "all";
+
+    var visible = allCourses.filter(function (course) {
+      if (query) {
+        return (course.title + " " + course.code + " " + course.term + " " + course.id).toLowerCase().includes(query);
+      }
+      if (!hasMultiTerms || activeTerm === "all") return true;
+      return extractCourseTermKey(course) === activeTerm;
     }).slice().sort(function (a, b) {
       var aHas = Number((a.recordings || 0) > 0);
       var bHas = Number((b.recordings || 0) > 0);
       return bHas - aHas;
     });
+
+    var termBarHtml = "";
+    if (hasMultiTerms) {
+      var primaryTerms = termsDesc.slice(0, 3);
+      var olderTerms = termsDesc.slice(3);
+      var pillsHtml = primaryTerms.map(function (tk, idx) {
+        var isCurrent = tk === newestTerm;
+        var isActive = !query && activeTerm === tk;
+        var label = (isCurrent && idx === 0 ? "当前学期 · " : "") + shortTermLabel(tk);
+        return '<button type="button" class="campus-term-pill' + (isActive ? ' is-active' : '') +
+          '" data-action="campus-select-term" data-term="' + esc(tk) + '" aria-pressed="' + (isActive ? 'true' : 'false') + '">' +
+          '<span>' + esc(label) + '</span><span class="campus-term-count">' + esc(termCounts[tk]) + '</span></button>';
+      }).join("");
+      var moreSelectHtml = "";
+      if (olderTerms.length > 0) {
+        var olderSelected = !query && olderTerms.indexOf(activeTerm) >= 0;
+        moreSelectHtml = '<select class="campus-term-more-select' + (olderSelected ? ' is-active' : '') +
+          '" data-campus-term-select aria-label="选择更早学期">' +
+          '<option value=""' + (!olderSelected ? ' selected' : '') + '>更早学期 (' + olderTerms.length + ') ▾</option>' +
+          olderTerms.map(function (tk) {
+            return '<option value="' + esc(tk) + '"' + (olderSelected && activeTerm === tk ? ' selected' : '') + '>' +
+              esc(shortTermLabel(tk)) + ' (' + termCounts[tk] + ')</option>';
+          }).join("") + '</select>';
+      }
+      var allActive = !query && activeTerm === "all";
+      var allPill = '<button type="button" class="campus-term-pill' + (allActive ? ' is-active' : '') +
+        '" data-action="campus-select-term" data-term="all" aria-pressed="' + (allActive ? 'true' : 'false') + '">' +
+        '<span>全部</span><span class="campus-term-count">' + esc(allCourses.length) + '</span></button>';
+      var searchScopeHint = query ? '<span class="campus-term-search-hint">已跨全部 ' + termsDesc.length + ' 个学期搜索</span>' : '';
+      termBarHtml = '<div class="campus-term-bar" role="tablist" aria-label="按学期切换课程" data-campus-term-bar>' +
+        pillsHtml + moreSelectHtml + allPill + searchScopeHint + '</div>';
+    }
+
+    var archiveStripHtml = "";
+    if (!query && hasMultiTerms && activeTerm !== "all" && activeTerm !== newestTerm) {
+      var termNotesTotal = visible.reduce(function (acc, c) { return acc + Number(c.notes_count || 0); }, 0);
+      archiveStripHtml = '<div class="campus-archive-strip" role="status" data-campus-archive-strip>' +
+        '<div class="campus-archive-copy"><strong>📦 ' + esc(activeTerm) + ' · 历史归档</strong>' +
+        '<span>共 ' + esc(visible.length) + ' 门课程 · 含 ' + esc(termNotesTotal) + ' 份已整理笔记/总结（支持随时查阅与导出 PDF，不参与自动同步）</span></div>' +
+        '<div class="campus-archive-actions">' +
+        button("导出本学期 PDF (.zip)", "export-term-notes-pdf", { small: true, quiet: true, attrs: { "data-term": activeTerm } }) +
+        '</div></div>';
+    }
+
     var titleCounts = {};
-    state.campus.courses.forEach(function (course) { titleCounts[course.title] = (titleCounts[course.title] || 0) + 1; });
+    allCourses.forEach(function (course) { titleCounts[course.title] = (titleCounts[course.title] || 0) + 1; });
     var items = visible.map(function (course) {
       var titleTerm = String(course.title || '').match(/\(([^()]*学期[^()]*)\)$/);
+      var courseTermKey = extractCourseTermKey(course);
+      var isArchivedCourse = Boolean(hasMultiTerms && newestTerm && courseTermKey && courseTermKey !== newestTerm);
       var hasDuplicateTitle = titleCounts[course.title] > 1;
       var classLabel = hasDuplicateTitle && course.id
         ? ' · 教学班 …' + esc(course.id.slice(-6)) : '';
-      var deltaLabel = formatDeltaSummary(course.last_delta);
+      var deltaLabel = isArchivedCourse ? "" : formatDeltaSummary(course.last_delta);
       var deltaBadge = deltaLabel ? ' <span class="course-delta-badge" data-course-delta>' + esc(deltaLabel) + '</span>' : '';
-      var tracked = isCourseTracked(course.id);
+      var archiveBadge = isArchivedCourse ? ' <span class="course-archive-badge">历史归档</span>' : '';
+      var tracked = !isArchivedCourse && isCourseTracked(course.id);
       var trackBadge = tracked
         ? ' <span class="course-track-badge" data-course-track-badge><span class="track-pulse-dot" aria-hidden="true"></span>自动追踪中</span>'
         : '';
-      var trackBtn = '<button type="button" class="btn btn-small course-track-btn' + (tracked ? ' is-tracked' : '') +
-        '" data-action="toggle-course-track" data-course="' + esc(course.id) + '" data-course-track-toggle="' + esc(course.id) +
-        '" aria-pressed="' + (tracked ? 'true' : 'false') + '" title="' +
-        (tracked ? '已开启后台自动追踪，点击取消追踪' : '开启后后台定时检查本课课件、作业与新回放') + '">' +
-        (tracked ? '<span class="track-pulse-dot" aria-hidden="true"></span>已开启追踪' : '+ 自动追踪') + '</button>';
-      return '<article class="course-card' + (tracked ? ' is-tracked-course' : '') + '" data-course-card="' + esc(course.id) + '"><div class="course-content"><span class="course-meta">' + esc(titleTerm ? titleTerm[1] : course.term || '本学期') + classLabel + deltaBadge + trackBadge + '</span><h3>' + formatCourseTitleMarkup(course.title) +
+      var leftFooterBtn = isArchivedCourse
+        ? '<button type="button" class="btn btn-small btn-quiet" data-action="prune-one-stale-course" data-course-id="' + esc(course.id) +
+          '" data-course-title="' + esc(course.title) + '" data-notes-count="' + esc(String(course.notes_count || 0)) + '">删除归档</button>'
+        : '<button type="button" class="btn btn-small course-track-btn' + (tracked ? ' is-tracked' : '') +
+          '" data-action="toggle-course-track" data-course="' + esc(course.id) + '" data-course-track-toggle="' + esc(course.id) +
+          '" aria-pressed="' + (tracked ? 'true' : 'false') + '" title="' +
+          (tracked ? '已开启后台自动追踪，点击取消追踪' : '开启后后台定时检查本课课件、作业与新回放') + '">' +
+          (tracked ? '<span class="track-pulse-dot" aria-hidden="true"></span>已开启追踪' : '+ 自动追踪') + '</button>';
+      return '<article class="course-card' + (tracked ? ' is-tracked-course' : '') + (isArchivedCourse ? ' is-archived-course' : '') + '" data-course-card="' + esc(course.id) + '"><div class="course-content"><span class="course-meta">' + esc((titleTerm ? titleTerm[1] : course.term || '本学期').replace(/(第[123]学期)(?=[^\s])/, '$1 ')) + classLabel + archiveBadge + deltaBadge + trackBadge + '</span><h3>' + formatCourseTitleMarkup(course.title) +
         '</h3><p>' + esc(course.recordings) + ' 节课 · ' + esc(course.assignments || 0) + ' 项正式作业 · ' + esc(course.announcements || 0) + ' 则通知' +
         (course.calendar_items ? ' · ' + esc(course.calendar_items) + ' 项日历事项' : '') + '</p>' +
-        (course.read_only ? '<p class="course-readonly-note" role="status">' + cachedCourseNotice(course) + '</p>' : '') + '</div><div class="course-card-footer">' + trackBtn +
+        (!isArchivedCourse && course.read_only ? '<p class="course-readonly-note" role="status">' + cachedCourseNotice(course) + '</p>' : '') + '</div><div class="course-card-footer">' + leftFooterBtn +
         button("查看课程", "open-campus-course", { small: true, quiet: true, attrs: { "data-course": course.id } }) + '</div></article>';
     }).join("");
     var credentials = state.campus.configured && !state.recordings.editingCredentials
-      ? '<p>教学网已连接。登录凭据以明文保存在本机 .env 中。 ' +
-        button("北大 App 扫码刷新", "recording-qr-open", { small: true, primary: true }) + ' ' +
+      ? (state.campus.sessionExpired
+          ? '<p class="auto-track-notice" role="alert">⚠️ 当前保存的教学网 Cookie / 扫码会话已过期（本地已整理笔记与课件不受影响），请重新扫码续期。</p>'
+          : '') +
+        '<p>' + (state.campus.sessionExpired ? '当前会话已失效，需重新验证以同步新课程或拉取回放。 ' : '教学网已连接。登录凭据以明文保存在本机 .env 中。 ') +
+        button(state.campus.sessionExpired ? "立即扫码续期" : "北大 App 扫码刷新", "recording-qr-open", { small: true, primary: true }) + ' ' +
+        button(state.campus.sessionChecking ? "检测中…" : "重新检测状态", "campus-recheck-session", { small: true, quiet: true, disabled: Boolean(state.campus.sessionChecking) }) + ' ' +
         button("更换账号", "recording-edit-credentials", { small: true, quiet: true }) + ' ' +
         button("清除登录凭据", "recording-clear-credentials", { small: true, quiet: true }) + '</p>' + campusOverwriteExportHint()
       : (state.campus.cookieKeyMissing
@@ -1723,7 +1912,7 @@
         "toggle-local-recordings",
         { small: true, quiet: true }
       ) + '</span>' : '') +
-      '</div></div>' + campusOverwriteExportHint() + localRecordingsNoticeBar() + localRecordingsPanel(false) + autoTrackPanel() + recordingTaskStatus() + backgroundSyncStatus() + batchOrganizeStatus() + batchOrganizePanel() +
+      '</div></div>' + termBarHtml + archiveStripHtml + campusOverwriteExportHint() + localRecordingsNoticeBar() + localRecordingsPanel(false) + autoTrackPanel() + recordingTaskStatus() + backgroundSyncStatus() + batchOrganizeStatus() + batchOrganizePanel() +
        (state.campus.courses.some(function (course) { return !course.synced_at; }) ?
          '<p class="form-note hint">部分课程尚未更新，请先更新目录。</p>' : '') +
        (state.recordings.error ? '<p role="alert">' + esc(state.recordings.error) + '</p>' : '') +
@@ -2285,8 +2474,32 @@
     fallback();
   }
 
-  // Escape all source text first; local notes can contain arbitrary HTML.
-  function formatMath(tex) {
+  // Render LaTeX via local offline KaTeX when available; fall back to lightweight
+  // HTML-escaped regex renderer so notes remain readable even if KaTeX fails.
+  function formatMath(tex, displayMode) {
+    var rawTex = String(tex || '').trim();
+    if (!rawTex) return '';
+    if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
+      try {
+        var katexSrc = rawTex.replace(
+          /(^|[^\\])\b(begin|end)\{(cases|aligned|align\*?|array|matrix|pmatrix|bmatrix|vmatrix)\}/g,
+          '$1\\$2{$3}'
+        );
+        if (!displayMode && /\\begin\{align\*?\}/.test(katexSrc)) {
+          katexSrc = katexSrc
+            .replace(/\\begin\{align\*?\}/g, '\\begin{aligned}')
+            .replace(/\\end\{align\*?\}/g, '\\end{aligned}');
+        }
+        return window.katex.renderToString(katexSrc, {
+          displayMode: Boolean(displayMode),
+          throwOnError: false,
+          strict: 'ignore',
+          trust: false
+        });
+      } catch (_katexErr) {
+        // Fall through to lightweight renderer below.
+      }
+    }
     var symbols = {
       alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
       zeta: 'ζ', eta: 'η', theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ', lambda: 'λ',
@@ -2294,9 +2507,10 @@
       phi: 'φ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
       Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
       Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
-      le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠', approx: '≈', cong: '≅',
+      le: '≤', leq: '≤', ge: '≥', geq: '≥', ll: '≪', gg: '≫', ne: '≠', neq: '≠', approx: '≈', cong: '≅',
       equiv: '≡', sim: '∼', simeq: '≃', propto: '∝', times: '×', cdot: '·', div: '÷', pm: '±', mp: '∓',
       to: '→', rightarrow: '→', leftarrow: '←', Rightarrow: '⇒', Leftarrow: '⇐',
+      longrightarrow: '⟶', longleftarrow: '⟵', Longrightarrow: '⟹', Longleftarrow: '⟸', Longleftrightarrow: '⟺',
       implies: '⟹', impliedby: '⟸',
       leftrightarrow: '↔', Leftrightarrow: '⇔', iff: '⇔', maps: '↦', mapsto: '↦',
       'in': '∈', notin: '∉', ni: '∋', subset: '⊂', subseteq: '⊆', supset: '⊃', supseteq: '⊇',
@@ -2325,7 +2539,10 @@
         .replace(/\\(?:overline|bar)\{([^{}]*)\}/g, '<span class="math-overline">$1</span>')
         .replace(/\\hat\{([^{}]*)\}/g, '$1\u0302')
         .replace(/\\tilde\{([^{}]*)\}/g, '$1\u0303')
+        .replace(/\\dot\{([^{}]*)\}/g, '$1\u0307')
+        .replace(/\\ddot\{([^{}]*)\}/g, '$1\u0308')
         .replace(/\\vec\{([^{}]*)\}/g, '$1\u20d7')
+        .replace(/\\(?:big|Big|bigg|Bigg)[lr]?\s*([()[\]|])/g, '$1')
         .replace(/\\left\s*\\\}/g, '}').replace(/\\left\s*\\\{/g, '{')
         .replace(/\\right\s*\\\}/g, '}').replace(/\\right\s*\\\{/g, '{')
         .replace(/\\(?:left|right)\s*\\\|/g, '‖')
@@ -2402,19 +2619,22 @@
       codes.push('<code>' + esc(c) + '</code>');
       return '\u0000CODE' + (codes.length - 1) + '\u0000';
     }).replace(/\$\$([\s\S]+?)\$\$/g, function (_, m) {
-      maths.push('<span class="math-inline math-inline-display">' + formatMath(m) + '</span>');
+      maths.push('<span class="math-inline math-inline-display">' + formatMath(m, true) + '</span>');
       return '\u0000MATH' + (maths.length - 1) + '\u0000';
     }).replace(/\\\[([\s\S]+?)\\\]/g, function (_, m) {
-      maths.push('<span class="math-inline math-inline-display">' + formatMath(m) + '</span>');
+      maths.push('<span class="math-inline math-inline-display">' + formatMath(m, true) + '</span>');
       return '\u0000MATH' + (maths.length - 1) + '\u0000';
     }).replace(/\\\(([\s\S]+?)\\\)/g, function (_, m) {
-      maths.push('<span class="math-inline">' + formatMath(m) + '</span>');
+      maths.push('<span class="math-inline">' + formatMath(m, false) + '</span>');
       return '\u0000MATH' + (maths.length - 1) + '\u0000';
-    }).replace(/(^|[^\\])\$([^\s$][^$]*?[^\s$]|[^\s$])\$/g, function (_, pre, m) {
-      maths.push('<span class="math-inline">' + formatMath(m) + '</span>');
+    }).replace(/(^|[^\\])\$\s+([^$\n]*(?:\\[a-zA-Z]+|[=^_])[^$\n]*?)\s+\$/g, function (_, pre, m) {
+      maths.push('<span class="math-inline">' + formatMath(m, false) + '</span>');
+      return pre + '\u0000MATH' + (maths.length - 1) + '\u0000';
+    }).replace(/(^|[^\\])\$([^\s$\n][^$\n]*?[^\s$\n]|[^\s$\n])\$/g, function (_, pre, m) {
+      maths.push('<span class="math-inline">' + formatMath(m, false) + '</span>');
       return pre + '\u0000MATH' + (maths.length - 1) + '\u0000';
     }).replace(/\\?\bbegin\{(cases|aligned|align\*?|array|matrix|pmatrix|bmatrix|vmatrix)\}[\s\S]*?\\?\bend\{\1\}/g, function (m) {
-      maths.push('<span class="math-inline">' + formatMath(m) + '</span>');
+      maths.push('<span class="math-inline">' + formatMath(m, false) + '</span>');
       return '\u0000MATH' + (maths.length - 1) + '\u0000';
     }).replace(/<mention-date\s+start="(\d{4}-\d{2}-\d{2})"\s*\/>/g, function (_, d) {
       links.push('<span class="study-date-badge">📅 ' + esc(d) + '</span>');
@@ -2965,6 +3185,7 @@
     var fenceLang = '';
     var diagramBuf = [];
     var mathBlock = null;
+    var mathBlockDelim = '';
     var mathEnvEnd = null;
     var justAfterH2Heading = '';
     var openListTag = '';
@@ -3026,34 +3247,48 @@
         if (mathEnvEnd) {
           mathBlock.push(line);
           if (mathEnvEnd.test(line)) {
-            out.push('<div class="math-block">' + formatMath(mathBlock.join('\n')) + '</div>');
+            out.push('<div class="math-block">' + formatMath(mathBlock.join('\n'), true) + '</div>');
             mathBlock = null;
+            mathBlockDelim = '';
             mathEnvEnd = null;
           }
           continue;
         }
-        var closeMath = /^(.*)\$\$\s*$/.exec(line);
+        var closeMath = mathBlockDelim === 'bracket'
+          ? /^(.*)\\\]\s*$/.exec(line)
+          : /^(.*)\$\$\s*$/.exec(line);
         if (closeMath) {
           if (closeMath[1].trim()) mathBlock.push(closeMath[1]);
-          out.push('<div class="math-block">' + formatMath(mathBlock.join('\n')) + '</div>');
+          out.push('<div class="math-block">' + formatMath(mathBlock.join('\n'), true) + '</div>');
           mathBlock = null;
+          mathBlockDelim = '';
         } else {
           mathBlock.push(line);
         }
         continue;
       }
-      var singleMath = /^\s*\$\$(.+)\$\$\s*$/.exec(line);
+      var singleMath = /^\s*\$\$(.+)\$\$\s*$/.exec(line) || /^\s*\\\[(.+)\\\]\s*$/.exec(line);
       if (singleMath) {
         flushList();
-        out.push('<div class="math-block">' + formatMath(singleMath[1]) + '</div>');
+        out.push('<div class="math-block">' + formatMath(singleMath[1], true) + '</div>');
         continue;
       }
       var openMath = /^\s*\$\$(.*)$/.exec(line);
       if (openMath) {
         flushList();
         mathBlock = [];
+        mathBlockDelim = 'dollar';
         mathEnvEnd = null;
         if (openMath[1].trim()) mathBlock.push(openMath[1]);
+        continue;
+      }
+      var openBracketMath = /^\s*\\\[(.*)$/.exec(line);
+      if (openBracketMath) {
+        flushList();
+        mathBlock = [];
+        mathBlockDelim = 'bracket';
+        mathEnvEnd = null;
+        if (openBracketMath[1].trim()) mathBlock.push(openBracketMath[1]);
         continue;
       }
       var openEnv = /^\s*\\?\bbegin\{(cases|aligned|align\*?|array|matrix|pmatrix|bmatrix|vmatrix)\}/.exec(line);
@@ -3061,7 +3296,7 @@
         flushList();
         var envEndRe = new RegExp('\\\\?\\bend\\{' + openEnv[1].replace('*', '\\*') + '\\}');
         if (envEndRe.test(line)) {
-          out.push('<div class="math-block">' + formatMath(line) + '</div>');
+          out.push('<div class="math-block">' + formatMath(line, true) + '</div>');
         } else {
           mathBlock = [line];
           mathEnvEnd = envEndRe;
@@ -3340,7 +3575,7 @@
             for (var qi = 1; qi < quoteLines.length; qi += 1) bodyLines.push(quoteLines[qi]);
             var bodyHtml = bodyLines.map(function (bl) {
               var pureMath = /^\s*\$\$([^$]+)\$\$\s*$/.exec(bl);
-              if (pureMath) return '<div class="math-block is-in-callout">' + formatMath(pureMath[1]) + '</div>';
+              if (pureMath) return '<div class="math-block is-in-callout">' + formatMath(pureMath[1], true) + '</div>';
               if (/^[-*+]\s+/.test(bl)) return '<p class="note-callout-bullet">• ' + inline(bl.replace(/^[-*+]\s+/, '')) + '</p>';
               return '<p>' + inline(bl) + '</p>';
             }).join('');
@@ -3360,7 +3595,7 @@
       }
     }
     flushList();
-    if (mathBlock !== null) out.push('<div class="math-block">' + formatMath(mathBlock.join('\n')) + '</div>');
+    if (mathBlock !== null) out.push('<div class="math-block">' + formatMath(mathBlock.join('\n'), true) + '</div>');
     if (fenced && (fenceLang === 'diagram' || fenceLang === 'mermaid' || fenceLang === 'flowchart') && diagramBuf.length) {
       var tailDiag = renderVisualDiagramHtml(diagramBuf, fenceLang);
       if (tailDiag) out.push(tailDiag);
@@ -3628,10 +3863,11 @@
       '<nav class="refined-outline-bar' + (sections.length >= 2 ? ' is-two-col' : '') + '" style="--toc-rows:' + rows + '" aria-label="知识点目录">' +
       sections.map(function (s) {
         var idxCls = 'toc-idx' + (s.kind !== 'chap' ? (' is-' + s.kind) : '');
+        var plainTitle = String(s.cleanTitle || '').replace(/\$/g, '');
         return '<button type="button" class="refined-outline-pill" data-action="campus-jump-note-section" data-preview="' +
-          esc(key) + '" data-section="' + esc(s.raw) + '" title="' + esc(s.cleanTitle) + '">' +
+          esc(key) + '" data-section="' + esc(s.raw) + '" title="' + esc(plainTitle) + '">' +
           '<span class="' + idxCls + '">' + esc(s.idxLabel) + '</span>' +
-          '<span class="toc-text">' + esc(s.cleanTitle) + '</span>' +
+          '<span class="toc-text">' + formatInlineStudyText(s.cleanTitle) + '</span>' +
           '</button>';
       }).join('') +
       '</nav></details>';
@@ -3821,6 +4057,47 @@
         '</div>';
     }
     var coursewareBar = '';
+    if (lecture) {
+      var svCourse = state.campus.course;
+      var svRecId = key.indexOf(':') >= 0 ? key.slice(key.indexOf(':') + 1) : '';
+      var svLesson = svCourse && (svCourse.lessons || []).find(function (l) { return l.id === svRecId; });
+      var sv = (item && item.slideVerify) || (svLesson && svLesson.courseware && svLesson.courseware.slide_verify) || null;
+      if (sv && sv.status === 'verified') {
+        coursewareBar = '<div class="slide-verify-banner is-verified" role="status" data-slide-verify-banner="verified">' +
+          '<span class="slide-verify-icon" aria-hidden="true">✓</span>' +
+          '<span class="slide-verify-msg">' + esc(sv.message || '已通过画面视觉对齐原始 PDF 课件。') + '</span>' +
+          '</div>';
+      } else if (sv && sv.status === 'forced') {
+        coursewareBar = '<div class="slide-verify-banner is-forced" role="status" data-slide-verify-banner="forced">' +
+          '<span class="slide-verify-icon" aria-hidden="true">📄</span>' +
+          '<span class="slide-verify-msg">' + esc(sv.message || '已按人工确认将课件作为纯文本参考纳入。') + '</span>' +
+          '</div>';
+      } else if (sv && sv.status === 'mismatch_skipped') {
+        var recMat = sv.recommended || null;
+        var recoveryBtns = '';
+        if (recMat && recMat.material_path) {
+          recoveryBtns += button('改用「' + (recMat.material_title || recMat.title || '推荐课件').slice(0, 26) + '」重生成笔记',
+            'slide-verify-apply-recommended', {
+              small: true, primary: true,
+              disabled: courseTaskBusy(state.campus.courseId),
+              attrs: {
+                'data-course': state.campus.courseId,
+                'data-recording': svRecId,
+                'data-material-path': recMat.material_path
+              }
+            });
+        }
+        recoveryBtns += button('复用转写重新生成笔记', 'lecture-regenerate-with-courseware', {
+          small: true, quiet: true,
+          disabled: courseTaskBusy(state.campus.courseId),
+          attrs: { 'data-course': state.campus.courseId, 'data-recording': svRecId }
+        });
+        coursewareBar = '<div class="slide-verify-banner is-warn" role="status" data-slide-verify-banner="mismatch">' +
+          '<div class="slide-verify-msg"><strong>⚠ 课件画面校验提醒：</strong>' + esc(sv.message || '原课件与课堂画面未对齐，已自动跳过以防污染笔记。') + '</div>' +
+          '<div class="slide-verify-actions">' + recoveryBtns + '</div>' +
+          '</div>';
+      }
+    }
     var refiningNotice = lecture && item.refining
       ? '<div class="note-frames-extracting-banner" role="status">✨ 正在调用本地配置的模型剔除课堂闲谈、提炼核心考点并融合课堂投影与板书（' + lenLabel + '）…</div>'
       : '';
@@ -3856,7 +4133,11 @@
       : '';
     var toolbarHtml = (item.markdown && !isRefinedPendingView)
       ? '<div class="reader-toolbar">' +
-        button(isRefinedView ? '导出精细整理 PDF' : '导出 PDF', 'campus-download-markdown', {small:true, quiet:true, attrs:{'data-preview':key}}) +
+        button(isRefinedView ? '导出精细整理 PDF' : '导出 PDF', 'campus-download-markdown', {
+          small: true,
+          primary: true,
+          attrs: { 'data-preview': key, 'title': '导出带板书截图的 PDF 讲义' }
+        }) +
         '<input type="search" class="reader-search-input" data-reader-search="' + esc(key) + '" aria-label="搜索笔记内容" placeholder="搜索笔记内容" value="' + esc(item.query || '') + '">' +
         (query ? '<small class="reader-search-count" data-reader-search-count>' + (content.count ? '找到 ' + content.count + ' 处' : '无匹配') + '</small>' : '') + '</div>'
       : '';
@@ -3975,6 +4256,7 @@
             item.refineEstimate = msg.refine_estimate || null;
             if (!silentRefresh) item.noteMode = item.refinedAvailable ? 'refined' : 'raw';
             item.visuals = msg.visuals || [];
+            item.slideVerify = msg.slide_verify || null;
             item.oralHighlights = msg.oral_highlights || msg.clues || [];
             item.streaming = (msg.total_sections || 0) > (msg.done_sections || 0);
             item.streamDoneSections = msg.done_sections || 0;
@@ -4058,7 +4340,7 @@
       item.refinedMeta = result.body.refined_meta || null;
       item.refineEstimate = result.body.refine_estimate || null;
       if (!silentRefresh) item.noteMode = item.refinedAvailable ? 'refined' : 'raw';
-      item.visuals = result.body.visuals || []; item.framesExtracting = Boolean(result.body['keyframe' + 's_extracting']); item.quiz = result.body.quiz || null; item.logicMap = result.body.logic_map || null; item.oralHighlights = result.body.oral_highlights || result.body.clues || []; item.loading = false; render();
+      item.visuals = result.body.visuals || []; item.slideVerify = result.body.slide_verify || null; item.framesExtracting = Boolean(result.body['keyframe' + 's_extracting']); item.quiz = result.body.quiz || null; item.logicMap = result.body.logic_map || null; item.oralHighlights = result.body.oral_highlights || result.body.clues || []; item.loading = false; render();
       pollKeyframes();
     }).catch(function (error) {
       if (epoch !== accountQuotaEpoch) return;
@@ -4226,6 +4508,45 @@
         (lesson.transcript_available || lesson.notes_ready ? button("核对术语", "campus-review-term", {
           small: true, quiet: true, attrs: { "data-recording": lesson.id, "aria-expanded": review ? "true" : "false" }
         }) : ""));
+      var cw = lesson.courseware || {};
+      var cwSel = cw.selection || { mode: "auto", material_path: "", force_include: false };
+      var cwDef = cw.default_material || null;
+      var cwUploads = cw.local_uploads || [];
+      var cwSelectable = course.selectable_materials || [];
+      var cwSelectVal = cwSel.mode === "none" ? "none" : (cwSel.mode === "material" && cwSel.material_path ? ("material::" + cwSel.material_path) : "auto");
+      var cwAutoLabel = cwDef
+        ? ("自动匹配（推荐：" + cwDef.title + "）")
+        : (cwSelectable.length ? "自动匹配（抽帧后本地 0 Token 视觉扫描）" : "自动匹配（教学网暂无课件，可右侧上传本地 PDF）");
+      var cwOptions = '<option value="auto"' + (cwSelectVal === "auto" ? ' selected' : '') + '>' + esc(cwAutoLabel) + '</option>' +
+        cwSelectable.map(function (m) {
+          var v = "material::" + m.material_path;
+          return '<option value="' + esc(v) + '"' + (cwSelectVal === v ? ' selected' : '') + '>' + esc(m.title || m.filename) + '</option>';
+        }).join("") +
+        '<option value="none"' + (cwSelectVal === "none" ? ' selected' : '') + '>本讲不使用课件（仅回放 + VLM）</option>';
+      var cwUploadChips = cwUploads.map(function (u) {
+        return '<span class="lesson-cw-chip">📄 ' + esc(u.filename) +
+          '<button type="button" class="lesson-cw-chip-del" data-action="lesson-cw-delete-upload" data-course="' + esc(course.id) +
+          '" data-recording="' + esc(lesson.id) + '" data-material-id="' + esc(u.id) + '" aria-label="移除本地课件">×</button></span>';
+      }).join("");
+      var cwBusy = Boolean(courseTaskBusy(course.id));
+      var lessonCoursewareBarHtml = '<div class="lesson-courseware-bar" data-lesson-courseware-bar="' + esc(lesson.id) + '">' +
+        '<span class="lesson-cw-label">📎 本讲课件</span>' +
+        '<select class="lesson-cw-select" data-lesson-courseware-select data-course="' + esc(course.id) + '" data-recording="' + esc(lesson.id) + '"' + (cwBusy ? ' disabled' : '') + '>' + cwOptions + '</select>' +
+        (cwSel.mode !== "none"
+          ? '<label class="lesson-cw-force" title="勾选后即使 PDF 未投影在屏幕上（如带文字层的手写/电子讲义），也作为文本参考纳入笔记">' +
+            '<input type="checkbox" data-lesson-cw-force data-course="' + esc(course.id) + '" data-recording="' + esc(lesson.id) + '"' +
+            (cwSel.force_include ? ' checked' : '') + (cwBusy ? ' disabled' : '') + '> 强制纳入讲义</label>'
+          : '') +
+        '<label class="btn btn-small btn-quiet lesson-cw-upload-btn' + (cwBusy ? ' is-disabled' : '') + '">上传本地 PDF' +
+        '<input type="file" accept=".pdf,.pptx,.docx,.md,.txt" data-lesson-cw-upload data-course="' + esc(course.id) + '" data-recording="' + esc(lesson.id) + '"' + (cwBusy ? ' disabled' : '') + ' hidden></label>' +
+        (lesson.notes_available && lesson.transcript_available
+          ? button('按当前课件重生成笔记', 'lecture-regenerate-with-courseware', {
+              small: true, quiet: true, disabled: cwBusy,
+              attrs: { 'data-course': course.id, 'data-recording': lesson.id }
+            })
+          : '') +
+        (cwUploadChips ? '<div class="lesson-cw-uploads">' + cwUploadChips + '</div>' : '') +
+        '</div>';
       var emptyNotePrompt = !lesson.notes_available ? (
         '<aside class="lecture-empty-note-prompt" data-lesson-empty-prompt>' +
         '<strong>💡 本讲尚未生成课堂笔记</strong>' +
@@ -4252,7 +4573,7 @@
         '</div>' +
         (secondaryButtons ? '<details class="lecture-more-actions" data-persistent-disclosure="lecture-tools-' + esc(lesson.id) + '"><summary>更多工具</summary><div class="recording-secondary-bar">' + secondaryButtons + '</div></details>' : '') +
         (lesson.transcript_reviewed_pending ? '<small class="recording-published">转写术语已修正，可在「更多工具 → 核对术语」中更新笔记。</small>' : "") +
-        '</div>' + emptyNotePrompt + previewReader(course.id + ':' + lesson.id, true) + review + '</article>';
+        '</div>' + lessonCoursewareBarHtml + emptyNotePrompt + previewReader(course.id + ':' + lesson.id, true) + review + '</article>';
     }).join("");
     var materialQuery = section === "materials" ? (state.campus.materialQuery || '').trim().toLowerCase() : '';
     function matchesMaterial(item, lesson) {
@@ -4295,7 +4616,7 @@
             "aria-disabled": courseTaskBusy(course.id),
             "style": courseTaskBusy(course.id) ? "opacity:.55;cursor:not-allowed;transform:none" : "" }
         }) + (course.lessons.length > 1 ? button('批量整理本课', 'open-course-batch-organize',
-          {small:true, quiet:true, attrs:{'data-course':course.id}}) : '')
+          {small:true, quiet:true, attrs:{'data-course':course.id}}) : '') +
       button('导出本课笔记 (.zip)', 'campus-export-course-pdf',
         {small:true, quiet:true, attrs:{'data-course':course.id}}) + '</div></section>';
     var notice = course.read_only ? '<section class="panel" role="status">' + cachedCourseNotice(course) + '</section>' : '';
@@ -5206,8 +5527,11 @@
       ? ''
       : '<span class="nav-status-pill ' + (modelInfo.ready ? 'is-connected' : 'is-pending') + '">' +
         (modelInfo.ready ? '已配置' : '待配置') + '</span>';
-    var campusPill = '<span class="nav-status-pill' + (state.campus.configured ? ' is-connected' : '') + '">' +
-      (state.campus.configured ? '已连接' : '未连接') + '</span>';
+    var campusPill = !state.campus.configured
+      ? '<span class="nav-status-pill">未连接</span>'
+      : state.campus.sessionExpired
+        ? '<span class="nav-status-pill is-expired" title="教学网登录会话已过期，请重新扫码或登录">已过期</span>'
+        : '<span class="nav-status-pill is-connected">已连接</span>';
     return (
       '<div class="app-shell"><aside class="sidebar" aria-label="' +
       esc(COPY.nav.label) +
@@ -5415,7 +5739,14 @@
     if (total && task.progress_unit !== "remux") {
       detail += " · 剩余 " + taskRemainingText(task, remaining) + " " + taskUnitName(task);
     }
-    if (task.speed_bps && (task.progress_unit === "bytes" || task.progress_unit === "segments")) {
+    if (task.progress_unit === "audio_extract" && Number(task.bytes_done) > 0) {
+      var bDone = Number(task.bytes_done) || 0;
+      var bTotal = Number(task.bytes_total) || 0;
+      var bRem = Math.max(0, bTotal - bDone);
+      detail += " ｜ 已传输 " + formatTransfer(bDone) +
+        (bTotal ? " / " + formatTransfer(bTotal) + " · 剩余 " + formatTransfer(bRem) : "");
+    }
+    if (task.speed_bps && (task.progress_unit === "bytes" || task.progress_unit === "segments" || task.progress_unit === "audio_extract")) {
       detail += " · " + formatTransfer(task.speed_bps) + "/秒";
     }
     // Keep the lecture bar determinate even while switching between stages.
@@ -5434,14 +5765,51 @@
       '<span>' + esc(total ? percent + "% · " + detail : detail) + '</span></div>';
   }
 
+  function slideVerifyPromptBanner() {
+    var p = state.recordings && state.recordings.slideVerifyPrompt;
+    if (!p || !p.token) return "";
+    var rem = p.deadline_epoch
+      ? Math.max(0, Math.ceil(p.deadline_epoch - Date.now() / 1000))
+      : Math.max(0, Math.ceil(Number(p.remaining_seconds) || 0));
+    var rec = p.recommended || null;
+    var detail = '候选课件《' + esc(p.candidate_title || '未命名') + '》在课堂画面中仅命中 ' + esc(p.candidate_hits || 0) + ' 帧（未达视觉校验阈值）。';
+    if (rec && rec.title) {
+      detail += ' 本地 0 Token 扫描发现同课程《' + esc(rec.title) + '》命中 ' + esc(rec.matched_frames || 0) + ' 帧（' + esc(rec.matched_page_count || 0) + ' 页）。';
+    }
+    var actions = '';
+    if (rec && rec.title) {
+      actions += button('改用推荐课件（' + rec.title.slice(0, 22) + '）', 'slide-verify-decision', {
+        small: true, primary: true,
+        attrs: { 'data-token': p.token, 'data-decision': 'use_recommended' }
+      });
+    }
+    actions += button('强制使用原课件（讲义）', 'slide-verify-decision', {
+      small: true, quiet: true,
+      attrs: { 'data-token': p.token, 'data-decision': 'force_original' }
+    });
+    actions += button('立即跳过并继续', 'slide-verify-decision', {
+      small: true, quiet: true,
+      attrs: { 'data-token': p.token, 'data-decision': 'skip' }
+    });
+    return '<div class="slide-verify-prompt-card" role="alertdialog" aria-live="assertive" data-slide-verify-prompt="' + esc(p.token) + '">' +
+      '<div class="slide-verify-prompt-head">' +
+      '<strong>⚠ 课件视觉校验疑似错配</strong>' +
+      '<span class="slide-verify-countdown-pill">剩余 <b data-slide-verify-countdown>' + esc(rem) + '</b> 秒后自动跳过</span>' +
+      '</div>' +
+      '<p class="slide-verify-prompt-desc">' + detail + '</p>' +
+      '<div class="slide-verify-prompt-actions">' + actions + '</div>' +
+      '</div>';
+  }
+
   function recordingTaskStatus() {
+    var promptHtml = slideVerifyPromptBanner();
     var task = state.recordings.task;
-    if (!task || task.state === "idle") return "";
-    if (task.kind === 'sync' && task.state === 'done' && !task.error && !(task.warnings || []).length) return '';
+    if (!task || task.state === "idle") return promptHtml;
+    if (task.kind === 'sync' && task.state === 'done' && !task.error && !(task.warnings || []).length) return promptHtml;
     var activeCourseId = state.campus.courseId;
-    if (state.recordings.taskCourseId && state.recordings.taskCourseId !== activeCourseId && task.kind === "process") return "";
+    if (state.recordings.taskCourseId && state.recordings.taskCourseId !== activeCourseId && task.kind === "process") return promptHtml;
     if (state.recordings.taskCourseId && state.recordings.taskCourseId !== activeCourseId &&
-        task.kind === "sync" && state.view === "campus-course") return "";
+        task.kind === "sync" && state.view === "campus-course") return promptHtml;
     var activeStage = task.progress_unit === "audio_extract" ? "提取音轨" :
       task.progress_unit === "audio_parts" ? "音频流式转写" : (task.stage || "转写并生成笔记");
     var stepPrefix = task.stage_total
@@ -5459,7 +5827,7 @@
       ? '<small class="recording-failure-id">故障编号：' + esc(task.failure_id) + '</small>'
       : "";
     var isModelFail = task.state === "failed" && /未配置|模型配置|API Key|api_key|openai_api_key|dashscope_api_key|faster-whisper|401|402/i.test(task.error || "");
-    return '<div class="recording-task" role="status" aria-live="polite"><div class="recording-task-text">' + esc(message) +
+    return promptHtml + '<div class="recording-task" role="status" aria-live="polite"><div class="recording-task-text">' + esc(message) +
       (isModelFail ? button("前往模型配置", "open-models", { small: true, primary: true }) : "") +
       (task.state === "running" && task.kind === "sync" ? button("取消目录更新", "recording-cancel-sync", { small: true, quiet: true }) : "") +
       (task.state === "done" && /^\/api\//.test(task.result_url || '') ? (task.kind === "download"
@@ -6101,6 +6469,8 @@
         state.qrLogin.message = result.body.message || "北大 App 扫码登录成功！";
         state.recordings.configured = true;
         state.campus.configured = true;
+        state.campus.sessionExpired = false;
+        state.campus.sessionStatus = "valid";
         state.campus.cookieKeyMissing = false;
         state.recordings.editingCredentials = false;
         state.recordings.credentialsError = "";
@@ -6290,6 +6660,8 @@
       }
       state.recordings.configured = true;
       state.campus.configured = true;
+      state.campus.sessionExpired = false;
+      state.campus.sessionStatus = "valid";
       state.campus.cookieKeyMissing = false;
       state.recordings.editingCredentials = false;
       state.recordings.error = "";
@@ -6736,6 +7108,16 @@
           openCampusLesson(target.dataset.recording);
       });
     }
+    else if (action === "campus-select-term") {
+      state.campus.termFilter = target.dataset.term || "";
+      render();
+    }
+    else if (action === "export-term-notes-pdf") {
+      exportTermNotesPdf(target.dataset.term || "");
+    }
+    else if (action === "campus-recheck-session") {
+      checkCampusSession(true, true);
+    }
     else if (action === "campus-account-settings" || action === "open-campus-setup") {
       state.view = "campus-account";
       render();
@@ -7002,6 +7384,77 @@
     else if (action === "recording-cancel-sync") cancelRecordingSync();
     else if (action === "recording-cancel-background") updateBackgroundSync(false);
     else if (action === "recording-resume-background") updateBackgroundSync(true);
+    else if (action === "slide-verify-decision") {
+      var svToken = target.dataset.token || "";
+      var svDecision = target.dataset.decision || "skip";
+      if (!svToken) return;
+      requestJson("/api/recordings/slide-verify/decision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: svToken, decision: svDecision })
+      }).then(function (res) {
+        state.recordings.slideVerifyPrompt = null;
+        if (slideVerifyCountdownTimer) {
+          window.clearInterval(slideVerifyCountdownTimer);
+          slideVerifyCountdownTimer = null;
+        }
+        render();
+        if (res.ok && res.body && res.body.ok) {
+          var labels = {
+            use_recommended: "已切换为推荐课件，继续生成笔记…",
+            force_original: "已按讲义模式强制纳入原课件，继续生成笔记…",
+            skip: "已跳过该课件，继续基于回放与 VLM 生成笔记…"
+          };
+          showToast(labels[svDecision] || "已确认校验选择。");
+        } else {
+          showToast((res.body && (res.body.message || res.body.detail)) || "倒计时已结束，任务已按默认策略继续。");
+        }
+      });
+    }
+    else if (action === "slide-verify-apply-recommended") {
+      var recCourse = target.dataset.course || state.campus.courseId;
+      var recId = target.dataset.recording || "";
+      var matPath = target.dataset.materialPath || "";
+      if (!recCourse || !recId || !matPath) return;
+      requestJson("/api/campus/courses/" + encodeURIComponent(recCourse) + "/recordings/" + encodeURIComponent(recId) + "/courseware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "material", material_path: matPath, force_include: false })
+      }).then(function (res) {
+        if (!res.ok || !res.body) {
+          showToast((res.body && res.body.detail) || "切换推荐课件失败。");
+          return;
+        }
+        var lesson = state.campus.course && (state.campus.course.lessons || []).find(function (l) { return l.id === recId; });
+        if (lesson) lesson.courseware = res.body;
+        showToast("已切换推荐课件，正在复用转写重新生成笔记…");
+        processCampusRecording(recId, true, true);
+      });
+    }
+    else if (action === "lecture-regenerate-with-courseware") {
+      var regenId = target.dataset.recording || "";
+      if (!regenId) return;
+      showToast("正在复用已有转写与关键帧重新生成笔记…");
+      processCampusRecording(regenId, true, true);
+    }
+    else if (action === "lesson-cw-delete-upload") {
+      var delCourse = target.dataset.course || state.campus.courseId;
+      var delRec = target.dataset.recording || "";
+      var delMatId = target.dataset.materialId || "";
+      if (!delCourse || !delRec || !delMatId) return;
+      requestJson("/api/campus/courses/" + encodeURIComponent(delCourse) + "/recordings/" + encodeURIComponent(delRec) + "/courseware/upload/" + encodeURIComponent(delMatId), {
+        method: "DELETE"
+      }).then(function (res) {
+        if (!res.ok || !res.body) {
+          showToast((res.body && res.body.detail) || "移除本地课件失败。");
+          return;
+        }
+        var lesson = state.campus.course && (state.campus.course.lessons || []).find(function (l) { return l.id === delRec; });
+        if (lesson) lesson.courseware = res.body;
+        showToast("已移除本讲上传的本地课件。");
+        render();
+      });
+    }
     else if (action === "recording-download" || action === "campus-term-review-download") downloadRecording(target.dataset.recording);
     else if (action === "toggle-local-recordings") {
       state.localRecordings.open = !state.localRecordings.open;
@@ -7146,6 +7599,75 @@
     }
     if (event.target && event.target.id === "local-asr-mirror" && state.localAsr) {
       state.localAsr.mirror = String(event.target.value || "official");
+      return;
+    }
+    if (event.target && event.target.matches('[data-campus-term-select]')) {
+      var pickedTerm = String(event.target.value || "").trim();
+      if (pickedTerm) {
+        state.campus.termFilter = pickedTerm;
+        render();
+      }
+      return;
+    }
+    if (event.target && (event.target.matches('[data-lesson-courseware-select]') || event.target.matches('[data-lesson-cw-force]'))) {
+      var cwCourse = event.target.dataset.course || state.campus.courseId;
+      var cwRec = event.target.dataset.recording || "";
+      var bar = event.target.closest('[data-lesson-courseware-bar]');
+      var selEl = bar && bar.querySelector('[data-lesson-courseware-select]');
+      var forceEl = bar && bar.querySelector('[data-lesson-cw-force]');
+      if (!cwCourse || !cwRec || !selEl) return;
+      var rawVal = String(selEl.value || "auto");
+      var mode = "auto";
+      var materialPath = "";
+      if (rawVal === "none") {
+        mode = "none";
+      } else if (rawVal.indexOf("material::") === 0) {
+        mode = "material";
+        materialPath = rawVal.slice("material::".length);
+      }
+      var forceInc = Boolean(forceEl && forceEl.checked && mode !== "none");
+      requestJson("/api/campus/courses/" + encodeURIComponent(cwCourse) + "/recordings/" + encodeURIComponent(cwRec) + "/courseware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: mode, material_path: materialPath, force_include: forceInc })
+      }).then(function (res) {
+        if (!res.ok || !res.body) {
+          showToast((res.body && res.body.detail) || "保存本讲课件设置失败。");
+          return;
+        }
+        var lesson = state.campus.course && (state.campus.course.lessons || []).find(function (l) { return l.id === cwRec; });
+        if (lesson) lesson.courseware = res.body;
+        showToast(mode === "none" ? "已设为本讲不使用课件。" : "已保存本讲课件设置，生成或重生成笔记时生效。");
+        render();
+      });
+      return;
+    }
+    if (event.target && event.target.matches('[data-lesson-cw-upload]')) {
+      var upCourse = event.target.dataset.course || state.campus.courseId;
+      var upRec = event.target.dataset.recording || "";
+      var file = event.target.files && event.target.files[0];
+      event.target.value = "";
+      if (!upCourse || !upRec || !file) return;
+      var fd = new FormData();
+      fd.append("file", file);
+      showToast("正在上传本地课件：" + file.name + "…");
+      window.fetch("/api/campus/courses/" + encodeURIComponent(upCourse) + "/recordings/" + encodeURIComponent(upRec) + "/courseware/upload", {
+        method: "POST",
+        body: fd
+      }).then(function (resp) {
+        return resp.json().then(function (body) { return { ok: resp.ok, body: body }; });
+      }).then(function (res) {
+        if (!res.ok || !res.body) {
+          showToast((res.body && res.body.detail) || "上传本地课件失败。");
+          return;
+        }
+        var lesson = state.campus.course && (state.campus.course.lessons || []).find(function (l) { return l.id === upRec; });
+        if (lesson) lesson.courseware = res.body;
+        showToast("已上传本地课件：" + file.name);
+        render();
+      }).catch(function () {
+        showToast("上传本地课件失败，请检查文件格式与大小。");
+      });
       return;
     }
     if (event.target.matches('[data-auto-track-course-checkbox]')) {
@@ -7331,6 +7853,9 @@
       state.bootstrapping = false;
       render();
       loadMcpStatus({ silent: true });
+      if (state.campus.configured && !window.__uiTest) {
+        checkCampusSession(false, false);
+      }
       return pollRecordingTask(true)
         .then(function () {
           render();

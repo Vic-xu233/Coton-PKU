@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import errno
+import io
 import json
 import logging
 import math
@@ -15,6 +16,7 @@ import stat
 import threading
 import time
 import uuid
+import zipfile
 from copy import copy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -50,6 +52,165 @@ class PruneStaleCoursesRequest(BaseModel):
     delete_all_stale: bool = False
     confirm: bool = False
     allow_active: bool = False
+
+
+class LectureCoursewareRequest(BaseModel):
+    mode: str = "auto"  # "auto" | "material" | "none"
+    material_path: str = ""
+    force_include: bool = False
+
+
+class SlideVerifyDecisionRequest(BaseModel):
+    token: str = Field(..., min_length=1, max_length=128)
+    decision: str = Field(..., min_length=1, max_length=32)
+
+
+_SESSION_PROBE_LOCK = threading.Lock()
+_SESSION_PROBE_CACHE: dict[str, tuple[dict, float]] = {}
+_SESSION_PROBE_TTL_SECONDS = 300.0
+_SESSION_PROBE_ERROR_TTL_SECONDS = 30.0
+
+
+def _active_campus_cookie(settings) -> str:
+    from ..auth import is_cookie_input
+
+    bb_cookie = str(getattr(settings, "pku_bb_cookie", "") or "").strip()
+    if bb_cookie:
+        return bb_cookie
+    pw = str(getattr(settings, "pku_password", "") or "").strip()
+    if pw and is_cookie_input(pw):
+        return pw
+    return ""
+
+
+def _cookie_fingerprint(raw_cookie: str) -> str:
+    return hashlib.sha256(str(raw_cookie or "").encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+def mark_campus_session_valid(settings) -> None:
+    raw_cookie = _active_campus_cookie(settings)
+    if not raw_cookie:
+        return
+    fp = _cookie_fingerprint(raw_cookie)
+    payload = {
+        "configured": True,
+        "auth_mode": "cookie",
+        "status": "valid",
+        "expired": False,
+        "message": "",
+    }
+    with _SESSION_PROBE_LOCK:
+        _SESSION_PROBE_CACHE.clear()
+        _SESSION_PROBE_CACHE[fp] = (payload, time.monotonic() + _SESSION_PROBE_TTL_SECONDS)
+
+
+def mark_campus_session_expired(settings, message: str = "") -> None:
+    from ..auth import EXPIRED_COOKIE_SESSION_MESSAGE
+
+    raw_cookie = _active_campus_cookie(settings)
+    if not raw_cookie:
+        return
+    fp = _cookie_fingerprint(raw_cookie)
+    payload = {
+        "configured": True,
+        "auth_mode": "cookie",
+        "status": "expired",
+        "expired": True,
+        "message": message or EXPIRED_COOKIE_SESSION_MESSAGE,
+    }
+    with _SESSION_PROBE_LOCK:
+        _SESSION_PROBE_CACHE[fp] = (payload, time.monotonic() + _SESSION_PROBE_TTL_SECONDS)
+
+
+def clear_campus_session_probe_cache() -> None:
+    with _SESSION_PROBE_LOCK:
+        _SESSION_PROBE_CACHE.clear()
+
+
+def probe_campus_session(settings, *, force: bool = False) -> dict:
+    """Silently check whether the saved Blackboard cookie/QR session is still alive."""
+    from ..auth import (
+        CampusLoginRejected,
+        EXPIRED_COOKIE_SESSION_MESSAGE,
+        _build_cookie_session,
+        is_cookie_input,
+    )
+
+    username = str(getattr(settings, "pku_username", "") or "").strip()
+    password = str(getattr(settings, "pku_password", "") or "").strip()
+    raw_cookie = _active_campus_cookie(settings)
+
+    if not raw_cookie:
+        if username and password and not is_cookie_input(password):
+            return {
+                "configured": True,
+                "auth_mode": "password",
+                "status": "valid",
+                "expired": False,
+                "message": "",
+            }
+        return {
+            "configured": False,
+            "auth_mode": "none",
+            "status": "unconfigured",
+            "expired": False,
+            "message": "",
+        }
+
+    fp = _cookie_fingerprint(raw_cookie)
+    now = time.monotonic()
+    if not force:
+        with _SESSION_PROBE_LOCK:
+            cached = _SESSION_PROBE_CACHE.get(fp)
+            if cached is not None and cached[1] > now:
+                return dict(cached[0])
+
+    try:
+        client = _build_cookie_session(raw_cookie, verify=True)
+        try:
+            client.close()
+        except Exception:
+            pass
+        payload = {
+            "configured": True,
+            "auth_mode": "cookie",
+            "status": "valid",
+            "expired": False,
+            "message": "",
+        }
+        ttl = _SESSION_PROBE_TTL_SECONDS
+    except CampusLoginRejected:
+        payload = {
+            "configured": True,
+            "auth_mode": "cookie",
+            "status": "expired",
+            "expired": True,
+            "message": EXPIRED_COOKIE_SESSION_MESSAGE,
+        }
+        ttl = _SESSION_PROBE_TTL_SECONDS
+    except Exception:
+        payload = {
+            "configured": True,
+            "auth_mode": "cookie",
+            "status": "unknown",
+            "expired": False,
+            "message": "",
+        }
+        ttl = _SESSION_PROBE_ERROR_TTL_SECONDS
+
+    with _SESSION_PROBE_LOCK:
+        _SESSION_PROBE_CACHE[fp] = (payload, time.monotonic() + ttl)
+    return dict(payload)
+
+
+def _extract_course_term_key(row: dict) -> str:
+    term = str(row.get("term") or "").strip()
+    if term:
+        match = re.search(r"(\d{2}-\d{2}学年第[123]学期)", term)
+        return match.group(1) if match else term
+    title = str(row.get("title") or "")
+    match = re.search(r"\((\d{2}-\d{2}学年第[123]学期)[^()]*\)$", title)
+    return match.group(1) if match else ""
 
 def _cache_hit_pacing_seconds() -> float:
     raw = os.getenv("PKU_CACHE_HIT_PACING_SECONDS", "").strip()
@@ -647,6 +808,7 @@ class Work:
     stage_total: int = 0
     current_item: str = ""
     bytes_done: int = 0
+    bytes_total: int = 0
     speed_bps: int = 0
     local_mode: bool = False
     notion_synced: bool = False
@@ -2280,6 +2442,8 @@ class RecordingWorkManager:
             return
 
     def state(self) -> dict:
+        from ..slide_verify import get_active_prompt
+
         with self._lock:
             current = self._account_binding()
             visible_work = self._work is not None and (not hasattr(self, "_reservation") or self._reservation[0] == current)
@@ -2288,6 +2452,9 @@ class RecordingWorkManager:
                 value["background_sync"] = self._background_snapshot()
             if self._batch_organize is not None and self._batch_binding == current:
                 value["batch_organize"] = self._batch_organize_snapshot()
+            prompt = get_active_prompt()
+            if prompt is not None:
+                value["slide_verify_prompt"] = prompt
             return value
 
     def _batch_organize_snapshot(self):
@@ -3125,8 +3292,10 @@ class RecordingWorkManager:
                     self._work.progress_percent = 0
                 self._work.progress_unit = ""
                 self._work.bytes_done = 0
+                self._work.bytes_total = 0
                 self._work.speed_bps = 0
                 self._progress_started = time.monotonic()
+                self._bytes_started = 0.0
         self._sync_queue_stage()
 
     def _sync_queue_stage(self) -> None:
@@ -3175,34 +3344,46 @@ class RecordingWorkManager:
                   label: str = "") -> None:
         with self._lock:
             if self._work and self._work.state == "running":
-                # Network prefetch and audio decoding report on the same stream.
-                # Keep sample counts visible until the stage changes.
+                now_t = time.monotonic()
+                clean_bytes = max(0, int(bytes_done or 0))
+                if clean_bytes > 0 and not getattr(self, "_bytes_started", 0.0):
+                    self._bytes_started = now_t
                 if (self._work.kind in ("process", "refine")
                         and self._work.progress_unit in ("audio_extract", "audio_parts")
                         and unit in ("bytes", "segments")):
+                    if self._work.progress_unit == "audio_extract" and clean_bytes > 0:
+                        self._work.bytes_done = max(int(self._work.bytes_done or 0), clean_bytes)
+                        if unit == "bytes" and total > 0:
+                            self._work.bytes_total = max(int(self._work.bytes_total or 0), int(total))
+                        b_elapsed = max(now_t - (getattr(self, "_bytes_started", 0.0) or getattr(self, "_progress_started", now_t)), 0.1)
+                        self._work.speed_bps = int(self._work.bytes_done / b_elapsed)
                     return
                 self._work.progress_done = max(0, int(done))
                 self._work.progress_total = max(0, int(total))
                 self._work.progress_remaining = max(0, self._work.progress_total - self._work.progress_done)
                 self._work.progress_unit = unit
                 if self._work.kind in ("process", "refine"):
-                    # Lecture organization folds every sub-stage into one
-                    # overall bar; progress_done/total stay the raw sub-stage
-                    # counts for the detail line.
                     new_stage, overall_pct = _process_stage_and_percent(
                         unit, done, total, self._work.stage,
                         with_refine=self._work.auto_refine or self._work.kind == "refine",
                     )
                     self._work.stage = new_stage
-                    self._work.progress_percent = max(self._work.progress_percent, overall_pct)
+                    self._work.progress_percent = max(int(getattr(self._work, "progress_percent", 0) or 0), overall_pct)
                 else:
                     self._work.progress_percent = (min(100, int(self._work.progress_done / self._work.progress_total * 100))
                                                    if self._work.progress_total else 0)
                 if label:
                     self._work.current_item = label
-                self._work.bytes_done = max(0, bytes_done)
-                elapsed = max(time.monotonic() - getattr(self, "_progress_started", time.monotonic()), 0.1)
-                self._work.speed_bps = int(bytes_done / elapsed) if bytes_done else 0
+                if clean_bytes > 0:
+                    self._work.bytes_done = clean_bytes
+                    if unit == "bytes" and total > 0:
+                        self._work.bytes_total = max(int(self._work.bytes_total or 0), int(total))
+                    b_elapsed = max(now_t - (getattr(self, "_bytes_started", 0.0) or getattr(self, "_progress_started", now_t)), 0.1)
+                    self._work.speed_bps = int(clean_bytes / b_elapsed)
+                elif unit != "audio_extract":
+                    self._work.bytes_done = 0
+                    self._work.bytes_total = 0
+                    self._work.speed_bps = 0
         self._sync_queue_stage()
 
     def _start(self, kind: str, recording_key: str, action: Callable[[], str], *, course_id="") -> dict:
@@ -3220,6 +3401,7 @@ class RecordingWorkManager:
             self._work = Work(kind=kind, recording_id=recording_key,
                               course_id=course_id if course_id != "*" else "")
             self._progress_started = time.monotonic()
+            self._bytes_started = 0.0
             # The POST acknowledges this task, even if it finishes and another
             # request starts a new one before this response is returned.
             accepted = self.state()
@@ -3281,7 +3463,10 @@ class RecordingWorkManager:
                 message = "本机磁盘空间不足，任务未完成；已有记录会保留。请清理数据所在磁盘、释放空间后重试。"
             elif isinstance(exc, PermissionError):
                 message = "本机数据文件无法写入；已有记录已保留。请检查文件是否被占用以及数据目录的写入权限后重试。"
-            elif isinstance(exc, (ValueError, AIProviderError, DrainingError, CampusLoginRejected)):
+            elif isinstance(exc, CampusLoginRejected):
+                mark_campus_session_expired(self.settings, str(exc))
+                message = str(exc)
+            elif isinstance(exc, (ValueError, AIProviderError, DrainingError)):
                 message = str(exc)
             elif self._work and self._work.kind == "sync":
                 message = ("教学网目录已读取，但同步到 Notion 失败；已建立的页面会保留，请稍后重试。"
@@ -4076,7 +4261,7 @@ class RecordingWorkManager:
                                 job, metered_settings, include_keyframes=True,
                                 progress=self._progress, direct_oss=direct_oss,
                                 source_paths=source_paths, source_failures=source_failures,
-                                preserve_video=True,
+                                preserve_video=True, stage=self._stage,
                             )
                             if not result.notes:
                                 logger.warning("recording processing incomplete: %s", [error.split(":", 1)[0] for error in result.errors])
@@ -4101,6 +4286,21 @@ class RecordingWorkManager:
                             )
                             self._stage("从已有转写生成笔记")
                             transcript = json.loads(transcript_path.read_text("utf-8"))
+                            saved_kfs = _saved_keyframes(job.directory)
+                            if saved_kfs and (source_paths or (job.course_dir / "materials" / "index.json").is_file()):
+                                try:
+                                    from ..lecture_source_download import verify_lesson_sources
+                                    segs = transcript.get("segments") if isinstance(transcript, dict) else []
+                                    dur = float(segs[-1].get("end") or 0.0) if segs else None
+                                    admitted_paths, _ = verify_lesson_sources(
+                                        job, recording_id(job), self.settings,
+                                        list(source_paths or []), saved_kfs,
+                                        duration=dur, stage=self._stage, allow_pause=True,
+                                    )
+                                    source_paths = admitted_paths
+                                except Exception:
+                                    pass
+                            self._stage("解析 PDF 课件文本" if source_paths else "准备板书与课堂术语校准")
                             source_context = collect_note_sources(
                                 job.course_dir, job.recording.date, job.recording.title,
                                 allowed_paths=source_paths,
@@ -4113,7 +4313,7 @@ class RecordingWorkManager:
                                     recognize_blackboard_frames,
                                 )
                                 board_sources = recognize_blackboard_frames(
-                                    job.directory, transcript, metered_settings, course_title=job.label
+                                    job.directory, transcript, metered_settings, course_title=job.label, stage=self._stage
                                 )
                                 if board_sources:
                                     source_context.extend(board_sources)
@@ -4123,7 +4323,7 @@ class RecordingWorkManager:
                                 )
                                 if not has_readable_cw:
                                     bootstrap_slide_ocr_for_glossary(
-                                        job.directory, metered_settings, course_title=job.label
+                                        job.directory, metered_settings, course_title=job.label, stage=self._stage
                                     )
                                 glossary_source = extract_ocr_glossary_source(
                                     job.directory, board_sources, course_title=job.label
@@ -4354,12 +4554,27 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
         payload['notion_home'] = ({key: home[key] for key in
             ('id', 'url', 'parent_id', 'schema', 'active') if key in home} if home.get('id') else None)
         payload["campus_configured"] = bool(getattr(manager.settings, "pku_username", "") and getattr(manager.settings, "pku_password", ""))
+        payload["campus_username"] = str(getattr(manager.settings, "pku_username", "") or "").strip()
         payload.update(_campus_vault_status(root, payload["campus_configured"]))
         payload["demo_connection"] = bool(demo_connection)
         payload["demo_preview"] = False
         payload["cloud_web_mode"] = False
         payload["local_recordings"] = local_storage_summary(manager.settings)
-        payload.update(_catalog_sync_status(root, payload.get("courses") or []))
+        course_rows = payload.get("courses") or []
+        sync_status = _catalog_sync_status(root, course_rows)
+        payload.update(sync_status)
+        stale_id_set = {str(item.get("id") or "") for item in (sync_status.get("stale_courses") or []) if item.get("id")}
+        notes_counts = _local_course_notes_counts(root)
+        distinct_terms: set[str] = set()
+        for row in course_rows:
+            tkey = _extract_course_term_key(row)
+            row["term_key"] = tkey
+            if tkey:
+                distinct_terms.add(tkey)
+            cid_val = str(row.get("id") or "")
+            row["is_stale"] = cid_val in stale_id_set
+            row["notes_count"] = int(notes_counts.get(cid_val, 0))
+        payload["newest_term"] = max(distinct_terms) if distinct_terms else ""
         bg_running = (getattr(manager, "background_state", lambda: {})() or {}).get("state") == "running"
         payload["auto_track"] = build_auto_track_status(
             root,
@@ -5042,6 +5257,121 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
             detail="已下线单讲课件关联功能，课程资料请在「课程资料」中直接查看和下载。",
         )
 
+    def _courseware_state_payload(job: RecordingJob, key: str) -> dict:
+        from ..lecture_source_download import (
+            get_lecture_selection,
+            list_local_lecture_materials,
+            list_selectable_course_materials,
+            resolve_default_material,
+        )
+        from ..slide_verify import load_verify_receipt
+
+        selection = get_lecture_selection(job.course_dir, key)
+        default_mat = resolve_default_material(job, key)
+        selectable = list_selectable_course_materials(job.course_dir)
+        uploads = list_local_lecture_materials(job, key)
+        receipt = load_verify_receipt(job.directory / "keyframes")
+        return {
+            "ok": True,
+            "recording_id": key,
+            "selection": selection,
+            "default_material": (
+                {
+                    "title": default_mat["title"],
+                    "material_path": default_mat["material_path"],
+                    "filename": default_mat["filename"],
+                }
+                if default_mat
+                else None
+            ),
+            "selectable_materials": [
+                {
+                    "index": m["index"],
+                    "title": m["title"],
+                    "material_path": m["material_path"],
+                    "filename": m["filename"],
+                }
+                for m in selectable
+            ],
+            "local_uploads": uploads,
+            "slide_verify": receipt,
+        }
+
+    @app.get("/api/campus/courses/{course_id}/recordings/{key}/courseware")
+    def get_lecture_courseware(course_id: str, key: str) -> dict:
+        job = find_job(Path(manager.settings.data_dir), key, course_id)
+        if job is None or job.recording.course_id != course_id:
+            raise HTTPException(status_code=404, detail="这节录像不属于该课程。")
+        return _courseware_state_payload(job, key)
+
+    @app.post("/api/campus/courses/{course_id}/recordings/{key}/courseware")
+    def update_lecture_courseware(course_id: str, key: str, body: LectureCoursewareRequest) -> dict:
+        from ..lecture_source_download import set_lecture_selection
+        from ..slide_verify import clear_slide_alignment
+
+        job = find_job(Path(manager.settings.data_dir), key, course_id)
+        if job is None or job.recording.course_id != course_id:
+            raise HTTPException(status_code=404, detail="这节录像不属于该课程。")
+        try:
+            set_lecture_selection(
+                job.course_dir,
+                key,
+                mode=body.mode,
+                material_path=body.material_path,
+                force_include=body.force_include,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if body.mode == "none":
+            clear_slide_alignment(job.directory / "keyframes")
+        return _courseware_state_payload(job, key)
+
+    @app.post("/api/campus/courses/{course_id}/recordings/{key}/courseware/upload")
+    async def upload_lecture_courseware(
+        course_id: str, key: str, file: UploadFile = File(...)
+    ) -> dict:
+        from ..lecture_source_download import (
+            get_lecture_selection,
+            save_local_lecture_materials,
+            set_lecture_selection,
+        )
+
+        job = find_job(Path(manager.settings.data_dir), key, course_id)
+        if job is None or job.recording.course_id != course_id:
+            raise HTTPException(status_code=404, detail="这节录像不属于该课程。")
+        raw_bytes = await file.read()
+        filename = str(file.filename or "courseware.pdf")
+        try:
+            save_local_lecture_materials(job, key, [(filename, raw_bytes)])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        sel = get_lecture_selection(job.course_dir, key)
+        if sel["mode"] == "none":
+            set_lecture_selection(job.course_dir, key, mode="auto", force_include=False)
+        return _courseware_state_payload(job, key)
+
+    @app.delete("/api/campus/courses/{course_id}/recordings/{key}/courseware/upload/{material_id}")
+    def delete_lecture_courseware_upload(course_id: str, key: str, material_id: str) -> dict:
+        from ..lecture_source_download import remove_local_lecture_material
+
+        job = find_job(Path(manager.settings.data_dir), key, course_id)
+        if job is None or job.recording.course_id != course_id:
+            raise HTTPException(status_code=404, detail="这节录像不属于该课程。")
+        try:
+            remove_local_lecture_material(job, key, material_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _courseware_state_payload(job, key)
+
+    @app.post("/api/recordings/slide-verify/decision")
+    def recordings_slide_verify_decision(body: SlideVerifyDecisionRequest) -> dict:
+        from ..slide_verify import submit_decision
+
+        try:
+            return submit_decision(body.token, body.decision)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/campus/courses/{course_id}/materials/{material_index}/files/{file_index}")
     def campus_material_file(course_id: str, material_index: int, file_index: int):
         """Resolve a fresh Blackboard attachment URL with the user's local session."""
@@ -5378,11 +5708,17 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
                 pass
         for acct in dict.fromkeys(cleared_users):
             clear_session_cache(acct)
+        clear_campus_session_probe_cache()
         return JSONResponse({
             "ok": True,
             "configured": False,
             "message": "已安全清除已保存的教学网密码与 Cookie，已整理的课程与笔记均保留。",
         })
+
+    @app.get("/api/campus/session-check")
+    def campus_session_check(force: bool = False):
+        data = probe_campus_session(manager.settings, force=bool(force))
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/recordings/qr/start")
     def qr_login_start():
@@ -5494,6 +5830,7 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
                 clear_session_cache(username)
                 if previous_username and previous_username != username:
                     clear_session_cache(previous_username)
+                mark_campus_session_valid(manager.settings)
                 root_dir = Path(manager.settings.data_dir)
                 local_ids = _local_course_ids_on_disk(root_dir)
                 if local_ids:
@@ -5934,10 +6271,55 @@ def add_recording_routes(app: FastAPI, manager: RecordingWorkManager, *, demo_co
         return _zip_attachment_response(zip_bytes, zip_filename)
 
     @app.get("/api/campus/export-notes-zip")
-    def export_all_notes_zip_endpoint(course_id: str = "", include_summary: bool = True):
-        from .pdf_export import build_notes_pdf_zip
+    def export_all_notes_zip_endpoint(course_id: str = "", include_summary: bool = True, term: str = ""):
+        from .pdf_export import (
+            _clean_course_folder_name,
+            _clean_zip_entry_stem,
+            build_notes_pdf_zip,
+            build_watermarked_notes_pdf,
+            collect_course_pdf_sections,
+        )
 
         root = Path(manager.settings.data_dir)
+        term_filter = term.strip()
+        if term_filter and not course_id.strip():
+            from .campus_catalog import campus_courses
+
+            rows = campus_courses(root).get("courses") or []
+            matching_ids = [
+                str(r.get("id") or "")
+                for r in rows
+                if r.get("id") and _extract_course_term_key(r) == term_filter
+            ]
+            if not matching_ids:
+                raise HTTPException(status_code=404, detail=f"未找到学期「{term_filter}」的本地课程。")
+            buf = io.BytesIO()
+            pdf_count = 0
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for cid in matching_ids:
+                    c_sections = collect_course_pdf_sections(root, course_id=cid, include_summary=bool(include_summary))
+                    if not c_sections:
+                        continue
+                    folder_name = _clean_course_folder_name(c_sections[0].course_title, cid)
+                    used_stems: set[str] = set()
+                    for sec in c_sections:
+                        stem = _clean_zip_entry_stem(sec.doc_title, "笔记")
+                        if stem in used_stems:
+                            n = 2
+                            while f"{stem}-{n}" in used_stems:
+                                n += 1
+                            stem = f"{stem}-{n}"
+                        used_stems.add(stem)
+                        pdf_bytes = build_watermarked_notes_pdf(
+                            [sec],
+                            document_title=f"{sec.course_title} · {sec.doc_title}",
+                        )
+                        zf.writestr(f"{folder_name}/{stem}.pdf", pdf_bytes)
+                        pdf_count += 1
+            if not pdf_count:
+                raise HTTPException(status_code=404, detail=f"学期「{term_filter}」当前还没有可导出的课程笔记。")
+            return _zip_attachment_response(buf.getvalue(), f"{term_filter}-笔记.zip")
+
         zip_bytes, zip_filename = build_notes_pdf_zip(
             root,
             course_id=course_id.strip(),

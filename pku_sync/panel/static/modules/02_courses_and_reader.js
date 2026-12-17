@@ -58,8 +58,32 @@
     fallback();
   }
 
-  // Escape all source text first; local notes can contain arbitrary HTML.
-  function formatMath(tex) {
+  // Render LaTeX via local offline KaTeX when available; fall back to lightweight
+  // HTML-escaped regex renderer so notes remain readable even if KaTeX fails.
+  function formatMath(tex, displayMode) {
+    var rawTex = String(tex || '').trim();
+    if (!rawTex) return '';
+    if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
+      try {
+        var katexSrc = rawTex.replace(
+          /(^|[^\\])\b(begin|end)\{(cases|aligned|align\*?|array|matrix|pmatrix|bmatrix|vmatrix)\}/g,
+          '$1\\$2{$3}'
+        );
+        if (!displayMode && /\\begin\{align\*?\}/.test(katexSrc)) {
+          katexSrc = katexSrc
+            .replace(/\\begin\{align\*?\}/g, '\\begin{aligned}')
+            .replace(/\\end\{align\*?\}/g, '\\end{aligned}');
+        }
+        return window.katex.renderToString(katexSrc, {
+          displayMode: Boolean(displayMode),
+          throwOnError: false,
+          strict: 'ignore',
+          trust: false
+        });
+      } catch (_katexErr) {
+        // Fall through to lightweight renderer below.
+      }
+    }
     var symbols = {
       alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
       zeta: 'ζ', eta: 'η', theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ', lambda: 'λ',
@@ -67,9 +91,10 @@
       phi: 'φ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
       Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
       Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
-      le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠', approx: '≈', cong: '≅',
+      le: '≤', leq: '≤', ge: '≥', geq: '≥', ll: '≪', gg: '≫', ne: '≠', neq: '≠', approx: '≈', cong: '≅',
       equiv: '≡', sim: '∼', simeq: '≃', propto: '∝', times: '×', cdot: '·', div: '÷', pm: '±', mp: '∓',
       to: '→', rightarrow: '→', leftarrow: '←', Rightarrow: '⇒', Leftarrow: '⇐',
+      longrightarrow: '⟶', longleftarrow: '⟵', Longrightarrow: '⟹', Longleftarrow: '⟸', Longleftrightarrow: '⟺',
       implies: '⟹', impliedby: '⟸',
       leftrightarrow: '↔', Leftrightarrow: '⇔', iff: '⇔', maps: '↦', mapsto: '↦',
       'in': '∈', notin: '∉', ni: '∋', subset: '⊂', subseteq: '⊆', supset: '⊃', supseteq: '⊇',
@@ -98,7 +123,10 @@
         .replace(/\\(?:overline|bar)\{([^{}]*)\}/g, '<span class="math-overline">$1</span>')
         .replace(/\\hat\{([^{}]*)\}/g, '$1\u0302')
         .replace(/\\tilde\{([^{}]*)\}/g, '$1\u0303')
+        .replace(/\\dot\{([^{}]*)\}/g, '$1\u0307')
+        .replace(/\\ddot\{([^{}]*)\}/g, '$1\u0308')
         .replace(/\\vec\{([^{}]*)\}/g, '$1\u20d7')
+        .replace(/\\(?:big|Big|bigg|Bigg)[lr]?\s*([()[\]|])/g, '$1')
         .replace(/\\left\s*\\\}/g, '}').replace(/\\left\s*\\\{/g, '{')
         .replace(/\\right\s*\\\}/g, '}').replace(/\\right\s*\\\{/g, '{')
         .replace(/\\(?:left|right)\s*\\\|/g, '‖')
@@ -175,19 +203,22 @@
       codes.push('<code>' + esc(c) + '</code>');
       return '\u0000CODE' + (codes.length - 1) + '\u0000';
     }).replace(/\$\$([\s\S]+?)\$\$/g, function (_, m) {
-      maths.push('<span class="math-inline math-inline-display">' + formatMath(m) + '</span>');
+      maths.push('<span class="math-inline math-inline-display">' + formatMath(m, true) + '</span>');
       return '\u0000MATH' + (maths.length - 1) + '\u0000';
     }).replace(/\\\[([\s\S]+?)\\\]/g, function (_, m) {
-      maths.push('<span class="math-inline math-inline-display">' + formatMath(m) + '</span>');
+      maths.push('<span class="math-inline math-inline-display">' + formatMath(m, true) + '</span>');
       return '\u0000MATH' + (maths.length - 1) + '\u0000';
     }).replace(/\\\(([\s\S]+?)\\\)/g, function (_, m) {
-      maths.push('<span class="math-inline">' + formatMath(m) + '</span>');
+      maths.push('<span class="math-inline">' + formatMath(m, false) + '</span>');
       return '\u0000MATH' + (maths.length - 1) + '\u0000';
-    }).replace(/(^|[^\\])\$([^\s$][^$]*?[^\s$]|[^\s$])\$/g, function (_, pre, m) {
-      maths.push('<span class="math-inline">' + formatMath(m) + '</span>');
+    }).replace(/(^|[^\\])\$\s+([^$\n]*(?:\\[a-zA-Z]+|[=^_])[^$\n]*?)\s+\$/g, function (_, pre, m) {
+      maths.push('<span class="math-inline">' + formatMath(m, false) + '</span>');
+      return pre + '\u0000MATH' + (maths.length - 1) + '\u0000';
+    }).replace(/(^|[^\\])\$([^\s$\n][^$\n]*?[^\s$\n]|[^\s$\n])\$/g, function (_, pre, m) {
+      maths.push('<span class="math-inline">' + formatMath(m, false) + '</span>');
       return pre + '\u0000MATH' + (maths.length - 1) + '\u0000';
     }).replace(/\\?\bbegin\{(cases|aligned|align\*?|array|matrix|pmatrix|bmatrix|vmatrix)\}[\s\S]*?\\?\bend\{\1\}/g, function (m) {
-      maths.push('<span class="math-inline">' + formatMath(m) + '</span>');
+      maths.push('<span class="math-inline">' + formatMath(m, false) + '</span>');
       return '\u0000MATH' + (maths.length - 1) + '\u0000';
     }).replace(/<mention-date\s+start="(\d{4}-\d{2}-\d{2})"\s*\/>/g, function (_, d) {
       links.push('<span class="study-date-badge">📅 ' + esc(d) + '</span>');
@@ -738,6 +769,7 @@
     var fenceLang = '';
     var diagramBuf = [];
     var mathBlock = null;
+    var mathBlockDelim = '';
     var mathEnvEnd = null;
     var justAfterH2Heading = '';
     var openListTag = '';
@@ -799,34 +831,48 @@
         if (mathEnvEnd) {
           mathBlock.push(line);
           if (mathEnvEnd.test(line)) {
-            out.push('<div class="math-block">' + formatMath(mathBlock.join('\n')) + '</div>');
+            out.push('<div class="math-block">' + formatMath(mathBlock.join('\n'), true) + '</div>');
             mathBlock = null;
+            mathBlockDelim = '';
             mathEnvEnd = null;
           }
           continue;
         }
-        var closeMath = /^(.*)\$\$\s*$/.exec(line);
+        var closeMath = mathBlockDelim === 'bracket'
+          ? /^(.*)\\\]\s*$/.exec(line)
+          : /^(.*)\$\$\s*$/.exec(line);
         if (closeMath) {
           if (closeMath[1].trim()) mathBlock.push(closeMath[1]);
-          out.push('<div class="math-block">' + formatMath(mathBlock.join('\n')) + '</div>');
+          out.push('<div class="math-block">' + formatMath(mathBlock.join('\n'), true) + '</div>');
           mathBlock = null;
+          mathBlockDelim = '';
         } else {
           mathBlock.push(line);
         }
         continue;
       }
-      var singleMath = /^\s*\$\$(.+)\$\$\s*$/.exec(line);
+      var singleMath = /^\s*\$\$(.+)\$\$\s*$/.exec(line) || /^\s*\\\[(.+)\\\]\s*$/.exec(line);
       if (singleMath) {
         flushList();
-        out.push('<div class="math-block">' + formatMath(singleMath[1]) + '</div>');
+        out.push('<div class="math-block">' + formatMath(singleMath[1], true) + '</div>');
         continue;
       }
       var openMath = /^\s*\$\$(.*)$/.exec(line);
       if (openMath) {
         flushList();
         mathBlock = [];
+        mathBlockDelim = 'dollar';
         mathEnvEnd = null;
         if (openMath[1].trim()) mathBlock.push(openMath[1]);
+        continue;
+      }
+      var openBracketMath = /^\s*\\\[(.*)$/.exec(line);
+      if (openBracketMath) {
+        flushList();
+        mathBlock = [];
+        mathBlockDelim = 'bracket';
+        mathEnvEnd = null;
+        if (openBracketMath[1].trim()) mathBlock.push(openBracketMath[1]);
         continue;
       }
       var openEnv = /^\s*\\?\bbegin\{(cases|aligned|align\*?|array|matrix|pmatrix|bmatrix|vmatrix)\}/.exec(line);
@@ -834,7 +880,7 @@
         flushList();
         var envEndRe = new RegExp('\\\\?\\bend\\{' + openEnv[1].replace('*', '\\*') + '\\}');
         if (envEndRe.test(line)) {
-          out.push('<div class="math-block">' + formatMath(line) + '</div>');
+          out.push('<div class="math-block">' + formatMath(line, true) + '</div>');
         } else {
           mathBlock = [line];
           mathEnvEnd = envEndRe;
@@ -1113,7 +1159,7 @@
             for (var qi = 1; qi < quoteLines.length; qi += 1) bodyLines.push(quoteLines[qi]);
             var bodyHtml = bodyLines.map(function (bl) {
               var pureMath = /^\s*\$\$([^$]+)\$\$\s*$/.exec(bl);
-              if (pureMath) return '<div class="math-block is-in-callout">' + formatMath(pureMath[1]) + '</div>';
+              if (pureMath) return '<div class="math-block is-in-callout">' + formatMath(pureMath[1], true) + '</div>';
               if (/^[-*+]\s+/.test(bl)) return '<p class="note-callout-bullet">• ' + inline(bl.replace(/^[-*+]\s+/, '')) + '</p>';
               return '<p>' + inline(bl) + '</p>';
             }).join('');
@@ -1133,7 +1179,7 @@
       }
     }
     flushList();
-    if (mathBlock !== null) out.push('<div class="math-block">' + formatMath(mathBlock.join('\n')) + '</div>');
+    if (mathBlock !== null) out.push('<div class="math-block">' + formatMath(mathBlock.join('\n'), true) + '</div>');
     if (fenced && (fenceLang === 'diagram' || fenceLang === 'mermaid' || fenceLang === 'flowchart') && diagramBuf.length) {
       var tailDiag = renderVisualDiagramHtml(diagramBuf, fenceLang);
       if (tailDiag) out.push(tailDiag);
@@ -1401,10 +1447,11 @@
       '<nav class="refined-outline-bar' + (sections.length >= 2 ? ' is-two-col' : '') + '" style="--toc-rows:' + rows + '" aria-label="知识点目录">' +
       sections.map(function (s) {
         var idxCls = 'toc-idx' + (s.kind !== 'chap' ? (' is-' + s.kind) : '');
+        var plainTitle = String(s.cleanTitle || '').replace(/\$/g, '');
         return '<button type="button" class="refined-outline-pill" data-action="campus-jump-note-section" data-preview="' +
-          esc(key) + '" data-section="' + esc(s.raw) + '" title="' + esc(s.cleanTitle) + '">' +
+          esc(key) + '" data-section="' + esc(s.raw) + '" title="' + esc(plainTitle) + '">' +
           '<span class="' + idxCls + '">' + esc(s.idxLabel) + '</span>' +
-          '<span class="toc-text">' + esc(s.cleanTitle) + '</span>' +
+          '<span class="toc-text">' + formatInlineStudyText(s.cleanTitle) + '</span>' +
           '</button>';
       }).join('') +
       '</nav></details>';
@@ -1594,6 +1641,47 @@
         '</div>';
     }
     var coursewareBar = '';
+    if (lecture) {
+      var svCourse = state.campus.course;
+      var svRecId = key.indexOf(':') >= 0 ? key.slice(key.indexOf(':') + 1) : '';
+      var svLesson = svCourse && (svCourse.lessons || []).find(function (l) { return l.id === svRecId; });
+      var sv = (item && item.slideVerify) || (svLesson && svLesson.courseware && svLesson.courseware.slide_verify) || null;
+      if (sv && sv.status === 'verified') {
+        coursewareBar = '<div class="slide-verify-banner is-verified" role="status" data-slide-verify-banner="verified">' +
+          '<span class="slide-verify-icon" aria-hidden="true">✓</span>' +
+          '<span class="slide-verify-msg">' + esc(sv.message || '已通过画面视觉对齐原始 PDF 课件。') + '</span>' +
+          '</div>';
+      } else if (sv && sv.status === 'forced') {
+        coursewareBar = '<div class="slide-verify-banner is-forced" role="status" data-slide-verify-banner="forced">' +
+          '<span class="slide-verify-icon" aria-hidden="true">📄</span>' +
+          '<span class="slide-verify-msg">' + esc(sv.message || '已按人工确认将课件作为纯文本参考纳入。') + '</span>' +
+          '</div>';
+      } else if (sv && sv.status === 'mismatch_skipped') {
+        var recMat = sv.recommended || null;
+        var recoveryBtns = '';
+        if (recMat && recMat.material_path) {
+          recoveryBtns += button('改用「' + (recMat.material_title || recMat.title || '推荐课件').slice(0, 26) + '」重生成笔记',
+            'slide-verify-apply-recommended', {
+              small: true, primary: true,
+              disabled: courseTaskBusy(state.campus.courseId),
+              attrs: {
+                'data-course': state.campus.courseId,
+                'data-recording': svRecId,
+                'data-material-path': recMat.material_path
+              }
+            });
+        }
+        recoveryBtns += button('复用转写重新生成笔记', 'lecture-regenerate-with-courseware', {
+          small: true, quiet: true,
+          disabled: courseTaskBusy(state.campus.courseId),
+          attrs: { 'data-course': state.campus.courseId, 'data-recording': svRecId }
+        });
+        coursewareBar = '<div class="slide-verify-banner is-warn" role="status" data-slide-verify-banner="mismatch">' +
+          '<div class="slide-verify-msg"><strong>⚠ 课件画面校验提醒：</strong>' + esc(sv.message || '原课件与课堂画面未对齐，已自动跳过以防污染笔记。') + '</div>' +
+          '<div class="slide-verify-actions">' + recoveryBtns + '</div>' +
+          '</div>';
+      }
+    }
     var refiningNotice = lecture && item.refining
       ? '<div class="note-frames-extracting-banner" role="status">✨ 正在调用本地配置的模型剔除课堂闲谈、提炼核心考点并融合课堂投影与板书（' + lenLabel + '）…</div>'
       : '';
@@ -1629,7 +1717,11 @@
       : '';
     var toolbarHtml = (item.markdown && !isRefinedPendingView)
       ? '<div class="reader-toolbar">' +
-        button(isRefinedView ? '导出精细整理 PDF' : '导出 PDF', 'campus-download-markdown', {small:true, quiet:true, attrs:{'data-preview':key}}) +
+        button(isRefinedView ? '导出精细整理 PDF' : '导出 PDF', 'campus-download-markdown', {
+          small: true,
+          primary: true,
+          attrs: { 'data-preview': key, 'title': '导出带板书截图的 PDF 讲义' }
+        }) +
         '<input type="search" class="reader-search-input" data-reader-search="' + esc(key) + '" aria-label="搜索笔记内容" placeholder="搜索笔记内容" value="' + esc(item.query || '') + '">' +
         (query ? '<small class="reader-search-count" data-reader-search-count>' + (content.count ? '找到 ' + content.count + ' 处' : '无匹配') + '</small>' : '') + '</div>'
       : '';
@@ -1748,6 +1840,7 @@
             item.refineEstimate = msg.refine_estimate || null;
             if (!silentRefresh) item.noteMode = item.refinedAvailable ? 'refined' : 'raw';
             item.visuals = msg.visuals || [];
+            item.slideVerify = msg.slide_verify || null;
             item.oralHighlights = msg.oral_highlights || msg.clues || [];
             item.streaming = (msg.total_sections || 0) > (msg.done_sections || 0);
             item.streamDoneSections = msg.done_sections || 0;
@@ -1831,7 +1924,7 @@
       item.refinedMeta = result.body.refined_meta || null;
       item.refineEstimate = result.body.refine_estimate || null;
       if (!silentRefresh) item.noteMode = item.refinedAvailable ? 'refined' : 'raw';
-      item.visuals = result.body.visuals || []; item.framesExtracting = Boolean(result.body['keyframe' + 's_extracting']); item.quiz = result.body.quiz || null; item.logicMap = result.body.logic_map || null; item.oralHighlights = result.body.oral_highlights || result.body.clues || []; item.loading = false; render();
+      item.visuals = result.body.visuals || []; item.slideVerify = result.body.slide_verify || null; item.framesExtracting = Boolean(result.body['keyframe' + 's_extracting']); item.quiz = result.body.quiz || null; item.logicMap = result.body.logic_map || null; item.oralHighlights = result.body.oral_highlights || result.body.clues || []; item.loading = false; render();
       pollKeyframes();
     }).catch(function (error) {
       if (epoch !== accountQuotaEpoch) return;
@@ -1999,6 +2092,45 @@
         (lesson.transcript_available || lesson.notes_ready ? button("核对术语", "campus-review-term", {
           small: true, quiet: true, attrs: { "data-recording": lesson.id, "aria-expanded": review ? "true" : "false" }
         }) : ""));
+      var cw = lesson.courseware || {};
+      var cwSel = cw.selection || { mode: "auto", material_path: "", force_include: false };
+      var cwDef = cw.default_material || null;
+      var cwUploads = cw.local_uploads || [];
+      var cwSelectable = course.selectable_materials || [];
+      var cwSelectVal = cwSel.mode === "none" ? "none" : (cwSel.mode === "material" && cwSel.material_path ? ("material::" + cwSel.material_path) : "auto");
+      var cwAutoLabel = cwDef
+        ? ("自动匹配（推荐：" + cwDef.title + "）")
+        : (cwSelectable.length ? "自动匹配（抽帧后本地 0 Token 视觉扫描）" : "自动匹配（教学网暂无课件，可右侧上传本地 PDF）");
+      var cwOptions = '<option value="auto"' + (cwSelectVal === "auto" ? ' selected' : '') + '>' + esc(cwAutoLabel) + '</option>' +
+        cwSelectable.map(function (m) {
+          var v = "material::" + m.material_path;
+          return '<option value="' + esc(v) + '"' + (cwSelectVal === v ? ' selected' : '') + '>' + esc(m.title || m.filename) + '</option>';
+        }).join("") +
+        '<option value="none"' + (cwSelectVal === "none" ? ' selected' : '') + '>本讲不使用课件（仅回放 + VLM）</option>';
+      var cwUploadChips = cwUploads.map(function (u) {
+        return '<span class="lesson-cw-chip">📄 ' + esc(u.filename) +
+          '<button type="button" class="lesson-cw-chip-del" data-action="lesson-cw-delete-upload" data-course="' + esc(course.id) +
+          '" data-recording="' + esc(lesson.id) + '" data-material-id="' + esc(u.id) + '" aria-label="移除本地课件">×</button></span>';
+      }).join("");
+      var cwBusy = Boolean(courseTaskBusy(course.id));
+      var lessonCoursewareBarHtml = '<div class="lesson-courseware-bar" data-lesson-courseware-bar="' + esc(lesson.id) + '">' +
+        '<span class="lesson-cw-label">📎 本讲课件</span>' +
+        '<select class="lesson-cw-select" data-lesson-courseware-select data-course="' + esc(course.id) + '" data-recording="' + esc(lesson.id) + '"' + (cwBusy ? ' disabled' : '') + '>' + cwOptions + '</select>' +
+        (cwSel.mode !== "none"
+          ? '<label class="lesson-cw-force" title="勾选后即使 PDF 未投影在屏幕上（如带文字层的手写/电子讲义），也作为文本参考纳入笔记">' +
+            '<input type="checkbox" data-lesson-cw-force data-course="' + esc(course.id) + '" data-recording="' + esc(lesson.id) + '"' +
+            (cwSel.force_include ? ' checked' : '') + (cwBusy ? ' disabled' : '') + '> 强制纳入讲义</label>'
+          : '') +
+        '<label class="btn btn-small btn-quiet lesson-cw-upload-btn' + (cwBusy ? ' is-disabled' : '') + '">上传本地 PDF' +
+        '<input type="file" accept=".pdf,.pptx,.docx,.md,.txt" data-lesson-cw-upload data-course="' + esc(course.id) + '" data-recording="' + esc(lesson.id) + '"' + (cwBusy ? ' disabled' : '') + ' hidden></label>' +
+        (lesson.notes_available && lesson.transcript_available
+          ? button('按当前课件重生成笔记', 'lecture-regenerate-with-courseware', {
+              small: true, quiet: true, disabled: cwBusy,
+              attrs: { 'data-course': course.id, 'data-recording': lesson.id }
+            })
+          : '') +
+        (cwUploadChips ? '<div class="lesson-cw-uploads">' + cwUploadChips + '</div>' : '') +
+        '</div>';
       var emptyNotePrompt = !lesson.notes_available ? (
         '<aside class="lecture-empty-note-prompt" data-lesson-empty-prompt>' +
         '<strong>💡 本讲尚未生成课堂笔记</strong>' +
@@ -2025,7 +2157,7 @@
         '</div>' +
         (secondaryButtons ? '<details class="lecture-more-actions" data-persistent-disclosure="lecture-tools-' + esc(lesson.id) + '"><summary>更多工具</summary><div class="recording-secondary-bar">' + secondaryButtons + '</div></details>' : '') +
         (lesson.transcript_reviewed_pending ? '<small class="recording-published">转写术语已修正，可在「更多工具 → 核对术语」中更新笔记。</small>' : "") +
-        '</div>' + emptyNotePrompt + previewReader(course.id + ':' + lesson.id, true) + review + '</article>';
+        '</div>' + lessonCoursewareBarHtml + emptyNotePrompt + previewReader(course.id + ':' + lesson.id, true) + review + '</article>';
     }).join("");
     var materialQuery = section === "materials" ? (state.campus.materialQuery || '').trim().toLowerCase() : '';
     function matchesMaterial(item, lesson) {
@@ -2068,7 +2200,7 @@
             "aria-disabled": courseTaskBusy(course.id),
             "style": courseTaskBusy(course.id) ? "opacity:.55;cursor:not-allowed;transform:none" : "" }
         }) + (course.lessons.length > 1 ? button('批量整理本课', 'open-course-batch-organize',
-          {small:true, quiet:true, attrs:{'data-course':course.id}}) : '')
+          {small:true, quiet:true, attrs:{'data-course':course.id}}) : '') +
       button('导出本课笔记 (.zip)', 'campus-export-course-pdf',
         {small:true, quiet:true, attrs:{'data-course':course.id}}) + '</div></section>';
     var notice = course.read_only ? '<section class="panel" role="status">' + cachedCourseNotice(course) + '</section>' : '';

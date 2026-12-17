@@ -415,17 +415,26 @@ def stream_process_job(
                 keyframes = []
         result.keyframes = len(keyframes)
 
-    if keyframes and (job.course_dir / "materials" / "index.json").is_file():
+    if keyframes and (source_paths or (job.course_dir / "materials" / "index.json").is_file()):
         try:
-            from .lecture_source_download import keyframe_source_paths, match_materials_by_keyframes
+            from .lecture_source_download import verify_lesson_sources
             from .panel.recordings_api import recording_id
             key = recording_id(job)
-            match_materials_by_keyframes(job, key, settings)
-            matched_paths = keyframe_source_paths(job, key)
-            if matched_paths:
-                source_paths = list(dict.fromkeys([*(source_paths or []), *matched_paths]))
+            segs = transcript.get("segments") if isinstance(transcript, dict) else []
+            dur = float(segs[-1].get("end") or 0.0) if segs else None
+            admitted_paths, _verify_receipt = verify_lesson_sources(
+                job,
+                key,
+                settings,
+                list(source_paths or []),
+                keyframes,
+                duration=dur,
+                stage=stage,
+                allow_pause=True,
+            )
+            source_paths = admitted_paths
         except Exception:
-            pass  # Optional visual matching must not interrupt note processing.
+            pass  # Optional visual verification must not interrupt note processing.
 
     if transcript:
         try:
@@ -434,6 +443,8 @@ def stream_process_job(
             restore_saved_note(notes_path, transcript)
             source_context = None
             if not notes_path.exists():
+                if stage:
+                    stage("解析 PDF 课件文本" if source_paths else "准备板书与课堂术语校准")
                 source_context = collect_note_sources(
                     job.course_dir, job.recording.date, job.recording.title,
                     allowed_paths=source_paths,
@@ -446,7 +457,7 @@ def stream_process_job(
                         recognize_blackboard_frames,
                     )
                     board_sources = recognize_blackboard_frames(
-                        job.directory, transcript, settings, course_title=job.label
+                        job.directory, transcript, settings, course_title=job.label, stage=stage
                     )
                     if board_sources:
                         source_context.extend(board_sources)
@@ -455,7 +466,9 @@ def stream_process_job(
                         for r in source_context
                     )
                     if not has_readable_cw and keyframes:
-                        bootstrap_slide_ocr_for_glossary(job.directory, settings, course_title=job.label)
+                        bootstrap_slide_ocr_for_glossary(
+                            job.directory, settings, course_title=job.label, stage=stage
+                        )
                     glossary_source = extract_ocr_glossary_source(
                         job.directory, board_sources, course_title=job.label
                     )
@@ -485,7 +498,7 @@ def stream_process_job(
 def process_job(job: RecordingJob, settings, *, include_keyframes: bool = True, progress=None,
                 direct_oss: bool = False, source_paths: list[Path] | None = None,
                 source_failures: list[dict] | None = None,
-                preserve_video: bool = False) -> ProcessResult:
+                preserve_video: bool = False, stage=None) -> ProcessResult:
     """Transcribe, extract keyframes and write notes for one downloaded video."""
     result = ProcessResult(job=job)
     if not job.video.exists():
@@ -516,17 +529,26 @@ def process_job(job: RecordingJob, settings, *, include_keyframes: bool = True, 
         except Exception as exc:
             result.errors.append(f"keyframes: {exc}")
 
-    if keyframes and (job.course_dir / "materials" / "index.json").is_file():
+    if keyframes and (source_paths or (job.course_dir / "materials" / "index.json").is_file()):
         try:
-            from .lecture_source_download import match_materials_by_keyframes, keyframe_source_paths
+            from .lecture_source_download import verify_lesson_sources
             from .panel.recordings_api import recording_id
             key = recording_id(job)
-            match_materials_by_keyframes(job, key, settings)
-            matched_paths = keyframe_source_paths(job, key)
-            if matched_paths:
-                source_paths = list(dict.fromkeys([*(source_paths or []), *matched_paths]))
+            segs = transcript.get("segments") if isinstance(transcript, dict) else []
+            dur = float(segs[-1].get("end") or 0.0) if segs else None
+            admitted_paths, _verify_receipt = verify_lesson_sources(
+                job,
+                key,
+                settings,
+                list(source_paths or []),
+                keyframes,
+                duration=dur,
+                stage=stage,
+                allow_pause=True,
+            )
+            source_paths = admitted_paths
         except Exception:
-            pass  # Optional visual matching must not interrupt note processing.
+            pass  # Optional visual verification must not interrupt note processing.
 
     if transcript:
         try:
@@ -535,6 +557,8 @@ def process_job(job: RecordingJob, settings, *, include_keyframes: bool = True, 
             restore_saved_note(notes_path, transcript)
             source_context = None
             if not notes_path.exists():
+                if stage:
+                    stage("解析 PDF 课件文本" if source_paths else "准备板书与课堂术语校准")
                 source_context = collect_note_sources(
                     job.course_dir, job.recording.date, job.recording.title,
                     allowed_paths=source_paths,
@@ -547,7 +571,7 @@ def process_job(job: RecordingJob, settings, *, include_keyframes: bool = True, 
                         recognize_blackboard_frames,
                     )
                     board_sources = recognize_blackboard_frames(
-                        job.directory, transcript, settings, course_title=job.label
+                        job.directory, transcript, settings, course_title=job.label, stage=stage
                     )
                     if board_sources:
                         source_context.extend(board_sources)
@@ -556,7 +580,9 @@ def process_job(job: RecordingJob, settings, *, include_keyframes: bool = True, 
                         for r in source_context
                     )
                     if not has_readable_cw and keyframes:
-                        bootstrap_slide_ocr_for_glossary(job.directory, settings, course_title=job.label)
+                        bootstrap_slide_ocr_for_glossary(
+                            job.directory, settings, course_title=job.label, stage=stage
+                        )
                     glossary_source = extract_ocr_glossary_source(
                         job.directory, board_sources, course_title=job.label
                     )

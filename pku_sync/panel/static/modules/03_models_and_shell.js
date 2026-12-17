@@ -660,8 +660,11 @@
       ? ''
       : '<span class="nav-status-pill ' + (modelInfo.ready ? 'is-connected' : 'is-pending') + '">' +
         (modelInfo.ready ? '已配置' : '待配置') + '</span>';
-    var campusPill = '<span class="nav-status-pill' + (state.campus.configured ? ' is-connected' : '') + '">' +
-      (state.campus.configured ? '已连接' : '未连接') + '</span>';
+    var campusPill = !state.campus.configured
+      ? '<span class="nav-status-pill">未连接</span>'
+      : state.campus.sessionExpired
+        ? '<span class="nav-status-pill is-expired" title="教学网登录会话已过期，请重新扫码或登录">已过期</span>'
+        : '<span class="nav-status-pill is-connected">已连接</span>';
     return (
       '<div class="app-shell"><aside class="sidebar" aria-label="' +
       esc(COPY.nav.label) +
@@ -869,7 +872,14 @@
     if (total && task.progress_unit !== "remux") {
       detail += " · 剩余 " + taskRemainingText(task, remaining) + " " + taskUnitName(task);
     }
-    if (task.speed_bps && (task.progress_unit === "bytes" || task.progress_unit === "segments")) {
+    if (task.progress_unit === "audio_extract" && Number(task.bytes_done) > 0) {
+      var bDone = Number(task.bytes_done) || 0;
+      var bTotal = Number(task.bytes_total) || 0;
+      var bRem = Math.max(0, bTotal - bDone);
+      detail += " ｜ 已传输 " + formatTransfer(bDone) +
+        (bTotal ? " / " + formatTransfer(bTotal) + " · 剩余 " + formatTransfer(bRem) : "");
+    }
+    if (task.speed_bps && (task.progress_unit === "bytes" || task.progress_unit === "segments" || task.progress_unit === "audio_extract")) {
       detail += " · " + formatTransfer(task.speed_bps) + "/秒";
     }
     // Keep the lecture bar determinate even while switching between stages.
@@ -888,14 +898,51 @@
       '<span>' + esc(total ? percent + "% · " + detail : detail) + '</span></div>';
   }
 
+  function slideVerifyPromptBanner() {
+    var p = state.recordings && state.recordings.slideVerifyPrompt;
+    if (!p || !p.token) return "";
+    var rem = p.deadline_epoch
+      ? Math.max(0, Math.ceil(p.deadline_epoch - Date.now() / 1000))
+      : Math.max(0, Math.ceil(Number(p.remaining_seconds) || 0));
+    var rec = p.recommended || null;
+    var detail = '候选课件《' + esc(p.candidate_title || '未命名') + '》在课堂画面中仅命中 ' + esc(p.candidate_hits || 0) + ' 帧（未达视觉校验阈值）。';
+    if (rec && rec.title) {
+      detail += ' 本地 0 Token 扫描发现同课程《' + esc(rec.title) + '》命中 ' + esc(rec.matched_frames || 0) + ' 帧（' + esc(rec.matched_page_count || 0) + ' 页）。';
+    }
+    var actions = '';
+    if (rec && rec.title) {
+      actions += button('改用推荐课件（' + rec.title.slice(0, 22) + '）', 'slide-verify-decision', {
+        small: true, primary: true,
+        attrs: { 'data-token': p.token, 'data-decision': 'use_recommended' }
+      });
+    }
+    actions += button('强制使用原课件（讲义）', 'slide-verify-decision', {
+      small: true, quiet: true,
+      attrs: { 'data-token': p.token, 'data-decision': 'force_original' }
+    });
+    actions += button('立即跳过并继续', 'slide-verify-decision', {
+      small: true, quiet: true,
+      attrs: { 'data-token': p.token, 'data-decision': 'skip' }
+    });
+    return '<div class="slide-verify-prompt-card" role="alertdialog" aria-live="assertive" data-slide-verify-prompt="' + esc(p.token) + '">' +
+      '<div class="slide-verify-prompt-head">' +
+      '<strong>⚠ 课件视觉校验疑似错配</strong>' +
+      '<span class="slide-verify-countdown-pill">剩余 <b data-slide-verify-countdown>' + esc(rem) + '</b> 秒后自动跳过</span>' +
+      '</div>' +
+      '<p class="slide-verify-prompt-desc">' + detail + '</p>' +
+      '<div class="slide-verify-prompt-actions">' + actions + '</div>' +
+      '</div>';
+  }
+
   function recordingTaskStatus() {
+    var promptHtml = slideVerifyPromptBanner();
     var task = state.recordings.task;
-    if (!task || task.state === "idle") return "";
-    if (task.kind === 'sync' && task.state === 'done' && !task.error && !(task.warnings || []).length) return '';
+    if (!task || task.state === "idle") return promptHtml;
+    if (task.kind === 'sync' && task.state === 'done' && !task.error && !(task.warnings || []).length) return promptHtml;
     var activeCourseId = state.campus.courseId;
-    if (state.recordings.taskCourseId && state.recordings.taskCourseId !== activeCourseId && task.kind === "process") return "";
+    if (state.recordings.taskCourseId && state.recordings.taskCourseId !== activeCourseId && task.kind === "process") return promptHtml;
     if (state.recordings.taskCourseId && state.recordings.taskCourseId !== activeCourseId &&
-        task.kind === "sync" && state.view === "campus-course") return "";
+        task.kind === "sync" && state.view === "campus-course") return promptHtml;
     var activeStage = task.progress_unit === "audio_extract" ? "提取音轨" :
       task.progress_unit === "audio_parts" ? "音频流式转写" : (task.stage || "转写并生成笔记");
     var stepPrefix = task.stage_total
@@ -913,7 +960,7 @@
       ? '<small class="recording-failure-id">故障编号：' + esc(task.failure_id) + '</small>'
       : "";
     var isModelFail = task.state === "failed" && /未配置|模型配置|API Key|api_key|openai_api_key|dashscope_api_key|faster-whisper|401|402/i.test(task.error || "");
-    return '<div class="recording-task" role="status" aria-live="polite"><div class="recording-task-text">' + esc(message) +
+    return promptHtml + '<div class="recording-task" role="status" aria-live="polite"><div class="recording-task-text">' + esc(message) +
       (isModelFail ? button("前往模型配置", "open-models", { small: true, primary: true }) : "") +
       (task.state === "running" && task.kind === "sync" ? button("取消目录更新", "recording-cancel-sync", { small: true, quiet: true }) : "") +
       (task.state === "done" && /^\/api\//.test(task.result_url || '') ? (task.kind === "download"

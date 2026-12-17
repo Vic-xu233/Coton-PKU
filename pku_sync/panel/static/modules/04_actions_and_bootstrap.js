@@ -547,6 +547,8 @@
         state.qrLogin.message = result.body.message || "北大 App 扫码登录成功！";
         state.recordings.configured = true;
         state.campus.configured = true;
+        state.campus.sessionExpired = false;
+        state.campus.sessionStatus = "valid";
         state.campus.cookieKeyMissing = false;
         state.recordings.editingCredentials = false;
         state.recordings.credentialsError = "";
@@ -736,6 +738,8 @@
       }
       state.recordings.configured = true;
       state.campus.configured = true;
+      state.campus.sessionExpired = false;
+      state.campus.sessionStatus = "valid";
       state.campus.cookieKeyMissing = false;
       state.recordings.editingCredentials = false;
       state.recordings.error = "";
@@ -1182,6 +1186,16 @@
           openCampusLesson(target.dataset.recording);
       });
     }
+    else if (action === "campus-select-term") {
+      state.campus.termFilter = target.dataset.term || "";
+      render();
+    }
+    else if (action === "export-term-notes-pdf") {
+      exportTermNotesPdf(target.dataset.term || "");
+    }
+    else if (action === "campus-recheck-session") {
+      checkCampusSession(true, true);
+    }
     else if (action === "campus-account-settings" || action === "open-campus-setup") {
       state.view = "campus-account";
       render();
@@ -1448,6 +1462,77 @@
     else if (action === "recording-cancel-sync") cancelRecordingSync();
     else if (action === "recording-cancel-background") updateBackgroundSync(false);
     else if (action === "recording-resume-background") updateBackgroundSync(true);
+    else if (action === "slide-verify-decision") {
+      var svToken = target.dataset.token || "";
+      var svDecision = target.dataset.decision || "skip";
+      if (!svToken) return;
+      requestJson("/api/recordings/slide-verify/decision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: svToken, decision: svDecision })
+      }).then(function (res) {
+        state.recordings.slideVerifyPrompt = null;
+        if (slideVerifyCountdownTimer) {
+          window.clearInterval(slideVerifyCountdownTimer);
+          slideVerifyCountdownTimer = null;
+        }
+        render();
+        if (res.ok && res.body && res.body.ok) {
+          var labels = {
+            use_recommended: "已切换为推荐课件，继续生成笔记…",
+            force_original: "已按讲义模式强制纳入原课件，继续生成笔记…",
+            skip: "已跳过该课件，继续基于回放与 VLM 生成笔记…"
+          };
+          showToast(labels[svDecision] || "已确认校验选择。");
+        } else {
+          showToast((res.body && (res.body.message || res.body.detail)) || "倒计时已结束，任务已按默认策略继续。");
+        }
+      });
+    }
+    else if (action === "slide-verify-apply-recommended") {
+      var recCourse = target.dataset.course || state.campus.courseId;
+      var recId = target.dataset.recording || "";
+      var matPath = target.dataset.materialPath || "";
+      if (!recCourse || !recId || !matPath) return;
+      requestJson("/api/campus/courses/" + encodeURIComponent(recCourse) + "/recordings/" + encodeURIComponent(recId) + "/courseware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "material", material_path: matPath, force_include: false })
+      }).then(function (res) {
+        if (!res.ok || !res.body) {
+          showToast((res.body && res.body.detail) || "切换推荐课件失败。");
+          return;
+        }
+        var lesson = state.campus.course && (state.campus.course.lessons || []).find(function (l) { return l.id === recId; });
+        if (lesson) lesson.courseware = res.body;
+        showToast("已切换推荐课件，正在复用转写重新生成笔记…");
+        processCampusRecording(recId, true, true);
+      });
+    }
+    else if (action === "lecture-regenerate-with-courseware") {
+      var regenId = target.dataset.recording || "";
+      if (!regenId) return;
+      showToast("正在复用已有转写与关键帧重新生成笔记…");
+      processCampusRecording(regenId, true, true);
+    }
+    else if (action === "lesson-cw-delete-upload") {
+      var delCourse = target.dataset.course || state.campus.courseId;
+      var delRec = target.dataset.recording || "";
+      var delMatId = target.dataset.materialId || "";
+      if (!delCourse || !delRec || !delMatId) return;
+      requestJson("/api/campus/courses/" + encodeURIComponent(delCourse) + "/recordings/" + encodeURIComponent(delRec) + "/courseware/upload/" + encodeURIComponent(delMatId), {
+        method: "DELETE"
+      }).then(function (res) {
+        if (!res.ok || !res.body) {
+          showToast((res.body && res.body.detail) || "移除本地课件失败。");
+          return;
+        }
+        var lesson = state.campus.course && (state.campus.course.lessons || []).find(function (l) { return l.id === delRec; });
+        if (lesson) lesson.courseware = res.body;
+        showToast("已移除本讲上传的本地课件。");
+        render();
+      });
+    }
     else if (action === "recording-download" || action === "campus-term-review-download") downloadRecording(target.dataset.recording);
     else if (action === "toggle-local-recordings") {
       state.localRecordings.open = !state.localRecordings.open;
@@ -1592,6 +1677,75 @@
     }
     if (event.target && event.target.id === "local-asr-mirror" && state.localAsr) {
       state.localAsr.mirror = String(event.target.value || "official");
+      return;
+    }
+    if (event.target && event.target.matches('[data-campus-term-select]')) {
+      var pickedTerm = String(event.target.value || "").trim();
+      if (pickedTerm) {
+        state.campus.termFilter = pickedTerm;
+        render();
+      }
+      return;
+    }
+    if (event.target && (event.target.matches('[data-lesson-courseware-select]') || event.target.matches('[data-lesson-cw-force]'))) {
+      var cwCourse = event.target.dataset.course || state.campus.courseId;
+      var cwRec = event.target.dataset.recording || "";
+      var bar = event.target.closest('[data-lesson-courseware-bar]');
+      var selEl = bar && bar.querySelector('[data-lesson-courseware-select]');
+      var forceEl = bar && bar.querySelector('[data-lesson-cw-force]');
+      if (!cwCourse || !cwRec || !selEl) return;
+      var rawVal = String(selEl.value || "auto");
+      var mode = "auto";
+      var materialPath = "";
+      if (rawVal === "none") {
+        mode = "none";
+      } else if (rawVal.indexOf("material::") === 0) {
+        mode = "material";
+        materialPath = rawVal.slice("material::".length);
+      }
+      var forceInc = Boolean(forceEl && forceEl.checked && mode !== "none");
+      requestJson("/api/campus/courses/" + encodeURIComponent(cwCourse) + "/recordings/" + encodeURIComponent(cwRec) + "/courseware", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: mode, material_path: materialPath, force_include: forceInc })
+      }).then(function (res) {
+        if (!res.ok || !res.body) {
+          showToast((res.body && res.body.detail) || "保存本讲课件设置失败。");
+          return;
+        }
+        var lesson = state.campus.course && (state.campus.course.lessons || []).find(function (l) { return l.id === cwRec; });
+        if (lesson) lesson.courseware = res.body;
+        showToast(mode === "none" ? "已设为本讲不使用课件。" : "已保存本讲课件设置，生成或重生成笔记时生效。");
+        render();
+      });
+      return;
+    }
+    if (event.target && event.target.matches('[data-lesson-cw-upload]')) {
+      var upCourse = event.target.dataset.course || state.campus.courseId;
+      var upRec = event.target.dataset.recording || "";
+      var file = event.target.files && event.target.files[0];
+      event.target.value = "";
+      if (!upCourse || !upRec || !file) return;
+      var fd = new FormData();
+      fd.append("file", file);
+      showToast("正在上传本地课件：" + file.name + "…");
+      window.fetch("/api/campus/courses/" + encodeURIComponent(upCourse) + "/recordings/" + encodeURIComponent(upRec) + "/courseware/upload", {
+        method: "POST",
+        body: fd
+      }).then(function (resp) {
+        return resp.json().then(function (body) { return { ok: resp.ok, body: body }; });
+      }).then(function (res) {
+        if (!res.ok || !res.body) {
+          showToast((res.body && res.body.detail) || "上传本地课件失败。");
+          return;
+        }
+        var lesson = state.campus.course && (state.campus.course.lessons || []).find(function (l) { return l.id === upRec; });
+        if (lesson) lesson.courseware = res.body;
+        showToast("已上传本地课件：" + file.name);
+        render();
+      }).catch(function () {
+        showToast("上传本地课件失败，请检查文件格式与大小。");
+      });
       return;
     }
     if (event.target.matches('[data-auto-track-course-checkbox]')) {
@@ -1777,6 +1931,9 @@
       state.bootstrapping = false;
       render();
       loadMcpStatus({ silent: true });
+      if (state.campus.configured && !window.__uiTest) {
+        checkCampusSession(false, false);
+      }
       return pollRecordingTask(true)
         .then(function () {
           render();

@@ -3,6 +3,15 @@ name: Build Coton macOS DMG Release
 on:
   workflow_dispatch:
     inputs:
+      macos_runner:
+        description: 'Apple Silicon 构建机版本'
+        type: choice
+        required: true
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
+          - macos-latest
       build_intel:
         description: 'Also build Intel Mac (x86_64) DMG (in addition to Apple Silicon M1-M4)'
         required: false
@@ -23,7 +32,7 @@ permissions:
 jobs:
   build-apple-silicon:
     name: macOS Apple Silicon (M1/M2/M3/M4) DMG
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     env:
       UV_PYTHON: '3.12'
       COTON_MACOS_MIN_VERSION: '13.0'

@@ -388,10 +388,13 @@ def _cached_inferred(base: Path, binding: str, budget: int) -> Path | None:
 def _save_inferred_receipt(base: Path, typed: Path, binding: str):
     receipt = {"schema": 1, "source_sha256": binding, "suffix": typed.suffix.lower(),
                "bytes": typed.stat().st_size, "sha256": hashlib.sha256(typed.read_bytes()).hexdigest()}
-    target = base.with_name(base.name + ".source.json")
-    temporary = target.with_name(target.name + ".tmp")
-    temporary.write_text(json.dumps(receipt, sort_keys=True), "utf-8")
-    temporary.replace(target)
+    target = (base.with_name(base.name + ".source.json"))
+    temporary = (base.with_name(base.name + ".source.json.tmp"))
+    try:
+        temporary.write_text(json.dumps(receipt, sort_keys=True), "utf-8")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _keyframe_candidate_attachments(job: RecordingJob, recording_key: str) -> list[tuple[dict, dict]]:
@@ -437,14 +440,18 @@ def _keyframe_candidate_attachments(job: RecordingJob, recording_key: str) -> li
                 rank = (3, 0)
             ranked.append((rank, row, asset))
     ranked.sort(key=lambda entry: entry[0])
-    return [(row, asset) for _, row, asset in ranked[:MAX_FILES]]
+    return [(row, asset) for _, row, asset in ranked[:16]]
 
 
 def _atomic_json(path: Path, value) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), "utf-8")
-    temporary.replace(path)
+    safe_target = (path)
+    safe_target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = (path.with_name(path.name + ".tmp"))
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), "utf-8")
+        temporary.replace(safe_target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def keyframe_source_paths(job: RecordingJob, recording_key: str) -> list[Path]:
@@ -465,11 +472,362 @@ def keyframe_source_paths(job: RecordingJob, recording_key: str) -> list[Path]:
     return paths
 
 
+_SELECTIONS_FILENAME = "lecture-selections.json"
+_SELECTIONS_LOCK = threading.RLock()
+
+
+def _selections_path(course_dir: Path) -> Path:
+    return Path(course_dir) / "materials" / _SELECTIONS_FILENAME
+
+
+def get_lecture_selection(course_dir: Path, recording_key: str) -> dict:
+    """Return persisted per-lecture courseware selection: mode ('auto'|'material'|'none'), material_path, force_include."""
+    with _SELECTIONS_LOCK:
+        data = _read_json(_selections_path(course_dir), {})
+    raw = data.get(recording_key) if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {"mode": "auto", "material_path": "", "force_include": False}
+    mode = str(raw.get("mode") or "auto").strip().lower()
+    if mode not in {"auto", "material", "none"}:
+        mode = "auto"
+    return {
+        "mode": mode,
+        "material_path": str(raw.get("material_path") or "").strip(),
+        "force_include": bool(raw.get("force_include", False)),
+    }
+
+
+def set_lecture_selection(
+    course_dir: Path,
+    recording_key: str,
+    *,
+    mode: str = "auto",
+    material_path: str = "",
+    force_include: bool = False,
+) -> dict:
+    clean_mode = str(mode or "auto").strip().lower()
+    if clean_mode not in {"auto", "material", "none"}:
+        raise ValueError("不支持的课件模式（仅支持 auto / material / none）。")
+    clean_path = str(material_path or "").strip() if clean_mode == "material" else ""
+    if clean_mode == "material" and not clean_path:
+        raise ValueError("请指定要关联的课程课件。")
+    entry = {
+        "mode": clean_mode,
+        "material_path": clean_path,
+        "force_include": bool(force_include) if clean_mode != "none" else False,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with _SELECTIONS_LOCK:
+        target = _selections_path(course_dir)
+        data = _read_json(target, {})
+        if not isinstance(data, dict):
+            data = {}
+        data[recording_key] = entry
+        _atomic_json(target, data)
+    return {
+        "mode": entry["mode"],
+        "material_path": entry["material_path"],
+        "force_include": entry["force_include"],
+    }
+
+
+def list_selectable_course_materials(course_dir: Path) -> list[dict]:
+    """Return downloadable document entries from materials/index.json suitable for lecture slides."""
+    rows = _read_json(Path(course_dir) / "materials" / "index.json", [])
+    if not isinstance(rows, list):
+        return []
+    result: list[dict] = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        title = str(row.get("title") or "").strip()
+        path = str(row.get("path") or "").strip()
+        kind = str(row.get("kind") or "").strip()
+        if not path or kind in {"作业", "考试", "测试"} or any(w in title for w in _ASSIGNMENT_WORDS):
+            continue
+        docs = []
+        for asset in row.get("attachments") or []:
+            if not isinstance(asset, dict):
+                continue
+            fname = str(asset.get("filename") or "").strip()
+            suffix = Path(fname).suffix.lower()
+            if fname and (not suffix or suffix in SUPPORTED) and _safe_webdav_url(str(asset.get("path") or "")):
+                docs.append({"filename": fname, "path": str(asset.get("path") or "")})
+        if docs:
+            result.append({
+                "index": idx,
+                "title": title or docs[0]["filename"],
+                "material_path": path,
+                "filename": docs[0]["filename"],
+                "attachments": docs,
+            })
+    return result
+
+
+def resolve_default_material(job: RecordingJob, recording_key: str) -> dict | None:
+    """Return the auto-matched (date-matched) Blackboard material for this lecture, if any."""
+    try:
+        day = date.fromisoformat(job.recording.date[:10])
+    except ValueError:
+        return None
+    if not _single_lecture_that_day(job):
+        return None
+    for item in list_selectable_course_materials(job.course_dir):
+        values = [item["title"], item["material_path"], *(a["filename"] for a in item["attachments"])]
+        if any(_explicit_date(v, day) for v in values):
+            return item
+    return None
+
+
+def _cached_courseware_destination(job: RecordingJob, row: dict, asset: dict) -> Path:
+    filename = safe_name(str(asset.get("filename") or "courseware.pdf"))
+    binding = _source_binding(job, row, asset)[:12]
+    folder = job.course_dir / "materials" / ".courseware-cache" / binding
+    return folder / filename
+
+
+def _ensure_attachment_downloaded(
+    client, job: RecordingJob, row: dict, asset: dict, budget: int
+) -> Path | None:
+    url = _safe_webdav_url(str(asset.get("path") or ""))
+    if not url:
+        return None
+    dest = _cached_courseware_destination(job, row, asset)
+    binding = _source_binding(job, row, asset)
+    if dest.suffix:
+        if dest.is_file() and not dest.is_symlink() and dest.stat().st_size <= min(MAX_FILE_BYTES, budget):
+            if _looks_like_document(dest):
+                return dest.resolve()
+        fetched = _fetch_document(client, url, dest, budget)
+        return fetched.resolve() if fetched is not None else None
+    cached = _cached_inferred(dest, binding, budget)
+    if cached is not None:
+        return cached.resolve()
+    fetched = _fetch_document(client, url, dest, budget)
+    if fetched is not None:
+        try:
+            _save_inferred_receipt(dest, fetched, binding)
+        except OSError:
+            pass
+        return fetched.resolve()
+    return None
+
+
+def _open_campus_client_for_materials(settings):
+    if settings is None:
+        return None
+    username = str(getattr(settings, "pku_username", "") or "").strip()
+    password = str(getattr(settings, "pku_password", "") or "").strip()
+    bb_cookie = str(getattr(settings, "pku_bb_cookie", "") or "").strip()
+    if not bb_cookie and (not username or not password):
+        return None
+    from .auth import get_session
+
+    return get_session(username=username, password=password)
+
+
+def prepare_lesson_sources(
+    job: RecordingJob, recording_key: str, settings, stage=None
+) -> tuple[list[Path], list[dict]]:
+    """Download/collect candidate courseware for one lecture on demand (local personal mode)."""
+    selection = get_lecture_selection(job.course_dir, recording_key)
+    if selection["mode"] == "none":
+        return [], []
+
+    local_paths = local_upload_source_paths(job, recording_key)
+    raw_rows = _read_json(job.course_dir / "materials" / "index.json", [])
+    rows_by_path = {
+        str(r.get("path") or "").strip(): r
+        for r in (raw_rows if isinstance(raw_rows, list) else [])
+        if isinstance(r, dict) and str(r.get("path") or "").strip()
+    }
+
+    target_pairs: list[tuple[dict, dict]] = []
+    if selection["mode"] == "material":
+        chosen_row = rows_by_path.get(selection["material_path"])
+        if chosen_row is not None:
+            for asset in chosen_row.get("attachments") or []:
+                if not isinstance(asset, dict):
+                    continue
+                fname = str(asset.get("filename") or "").strip()
+                suffix = Path(fname).suffix.lower()
+                if fname and (not suffix or suffix in SUPPORTED):
+                    target_pairs.append((chosen_row, asset))
+    else:
+        target_pairs = _candidate_attachments(job, recording_key)
+
+    downloaded_paths: list[Path] = list(local_paths)
+    failures: list[dict] = []
+    if not target_pairs:
+        return downloaded_paths, failures
+
+    # Check local cache first before opening any Blackboard session.
+    remaining_budget = MAX_TOTAL_BYTES - sum(
+        p.stat().st_size for p in downloaded_paths if p.is_file()
+    )
+    uncached_pairs: list[tuple[dict, dict]] = []
+    for row, asset in target_pairs[:MAX_FILES]:
+        if remaining_budget <= 0:
+            break
+        dest = _cached_courseware_destination(job, row, asset)
+        binding = _source_binding(job, row, asset)
+        cached = None
+        if dest.suffix and dest.is_file() and not dest.is_symlink() and _looks_like_document(dest):
+            cached = dest.resolve()
+        elif not dest.suffix:
+            cached = _cached_inferred(dest, binding, remaining_budget)
+        if cached is not None:
+            if cached not in downloaded_paths:
+                downloaded_paths.append(cached)
+                remaining_budget -= cached.stat().st_size
+        else:
+            uncached_pairs.append((row, asset))
+
+    if uncached_pairs:
+        client = None
+        try:
+            if stage:
+                stage("正在按需下载本讲课件 PDF…")
+            client = _open_campus_client_for_materials(settings)
+            if client is not None:
+                for row, asset in uncached_pairs:
+                    if remaining_budget <= 0 or len(downloaded_paths) >= MAX_FILES:
+                        break
+                    fetched = _ensure_attachment_downloaded(client, job, row, asset, remaining_budget)
+                    if fetched is not None and fetched not in downloaded_paths:
+                        downloaded_paths.append(fetched)
+                        remaining_budget -= fetched.stat().st_size
+        except Exception as exc:
+            logger.warning("prepare_lesson_sources download failed: %s", type(exc).__name__)
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    return downloaded_paths, failures
+
+
+def download_scan_candidates(
+    job: RecordingJob, recording_key: str, settings, *, limit: int = 12, stage=None
+) -> list[dict]:
+    """Download/return cached candidate PDFs across the same course for 0-token visual scanning."""
+    ranked = _keyframe_candidate_attachments(job, recording_key)[: max(1, limit)]
+    if not ranked:
+        return []
+
+    raw_rows = _read_json(job.course_dir / "materials" / "index.json", [])
+    index_by_path = {
+        str(r.get("path") or "").strip(): idx
+        for idx, r in enumerate(raw_rows if isinstance(raw_rows, list) else [])
+        if isinstance(r, dict) and str(r.get("path") or "").strip()
+    }
+
+    results: list[dict] = []
+    uncached: list[tuple[dict, dict]] = []
+    budget = MAX_TOTAL_BYTES * 2
+    for row, asset in ranked:
+        dest = _cached_courseware_destination(job, row, asset)
+        binding = _source_binding(job, row, asset)
+        cached = None
+        if dest.suffix and dest.is_file() and not dest.is_symlink() and _looks_like_document(dest):
+            cached = dest.resolve()
+        elif not dest.suffix:
+            cached = _cached_inferred(dest, binding, budget)
+        if cached is not None and cached.suffix.lower() == ".pdf":
+            mpath = str(row.get("path") or "").strip()
+            results.append({
+                "local_path": str(cached),
+                "material_path": mpath,
+                "material_title": str(row.get("title") or cached.name),
+                "material_index": index_by_path.get(mpath),
+            })
+        else:
+            uncached.append((row, asset))
+
+    if uncached:
+        client = None
+        try:
+            client = _open_campus_client_for_materials(settings)
+            if client is not None:
+                total_uncached = min(len(uncached), max(1, limit - len(results)))
+                for idx, (row, asset) in enumerate(uncached, start=1):
+                    if len(results) >= limit or budget <= 0:
+                        break
+                    if stage:
+                        stage(f"下载同课程候选课件（{min(idx, total_uncached)}/{total_uncached}）")
+                    fetched = _ensure_attachment_downloaded(client, job, row, asset, min(MAX_FILE_BYTES, budget))
+                    if fetched is not None and fetched.suffix.lower() == ".pdf":
+                        budget -= fetched.stat().st_size
+                        mpath = str(row.get("path") or "").strip()
+                        results.append({
+                            "local_path": str(fetched),
+                            "material_path": mpath,
+                            "material_title": str(row.get("title") or fetched.name),
+                            "material_index": index_by_path.get(mpath),
+                        })
+        except Exception as exc:
+            logger.warning("download_scan_candidates failed: %s", type(exc).__name__)
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+    return results
+
+
+def verify_lesson_sources(
+    job: RecordingJob,
+    recording_key: str,
+    settings,
+    candidate_paths: list[Path],
+    keyframes: list[dict],
+    *,
+    duration: float | None = None,
+    stage=None,
+    allow_pause: bool = True,
+    pause_seconds: float | None = None,
+) -> tuple[list[Path], dict]:
+    """Visually verify candidate PDFs against keyframes (with 8s mismatch confirmation gate)."""
+    from .slide_verify import verify_and_resolve_lesson_pdfs
+
+    selection = get_lecture_selection(job.course_dir, recording_key)
+    explicit_none = selection["mode"] == "none"
+    force_include = bool(selection.get("force_include", False))
+
+    def _scan() -> list[dict]:
+        return download_scan_candidates(job, recording_key, settings, limit=12, stage=stage)
+
+    def _persist_switch(best: dict) -> None:
+        mpath = str(best.get("material_path") or "").strip()
+        if mpath:
+            set_lecture_selection(
+                job.course_dir,
+                recording_key,
+                mode="material",
+                material_path=mpath,
+                force_include=False,
+            )
+
+    return verify_and_resolve_lesson_pdfs(
+        job=job,
+        recording_key=recording_key,
+        settings=settings,
+        candidate_paths=candidate_paths,
+        keyframes=keyframes,
+        duration=duration,
+        force_include=force_include,
+        explicit_none=explicit_none,
+        stage=stage,
+        allow_pause=allow_pause,
+        pause_seconds=pause_seconds,
+        scan_candidates_fn=_scan if (job.course_dir / "materials" / "index.json").is_file() else None,
+        persist_switch_fn=_persist_switch,
+    )
+
+
 def match_materials_by_keyframes(job: RecordingJob, recording_key: str, settings=None, *, stage=None) -> list[dict]:
-    """Per-lecture courseware matching has been retired; keep as a safe no-op."""
+    """Compatibility wrapper retained for callers expecting the old helper."""
     return []
-
-
-def prepare_lesson_sources(job: RecordingJob, recording_key: str, settings, stage=None) -> tuple[list[Path] | None, list[dict]]:
-    """Per-lecture courseware selection/matching has been retired so all classmates share deterministic notes."""
-    return [], []

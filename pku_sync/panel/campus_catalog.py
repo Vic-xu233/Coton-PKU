@@ -336,6 +336,35 @@ def campus_course(root: Path, course_id: str) -> dict:
                 and (not row["summary_acceptance"]["notes_sha256"]
                      or remote_acceptance.get("notes_sha256") == row["summary_acceptance"]["notes_sha256"])):
             row["summary_acceptance"] = remote_acceptance
+        try:
+            from ..lecture_source_download import (
+                get_lecture_selection,
+                list_local_lecture_materials,
+                resolve_default_material,
+            )
+            from ..slide_verify import load_verify_receipt
+
+            rec_key = row["id"]
+            sel = get_lecture_selection(folder, rec_key)
+            def_mat = resolve_default_material(job, rec_key)
+            uploads = list_local_lecture_materials(job, rec_key)
+            verify_rec = load_verify_receipt(job.directory / "keyframes")
+            row["courseware"] = {
+                "selection": sel,
+                "default_material": (
+                    {
+                        "title": def_mat["title"],
+                        "material_path": def_mat["material_path"],
+                        "filename": def_mat["filename"],
+                    }
+                    if def_mat
+                    else None
+                ),
+                "local_uploads": uploads,
+                "slide_verify": verify_rec,
+            }
+        except Exception:
+            row["courseware"] = None
         lessons.append(row)
     raw_materials = _official_index(root, folder, course_id, "materials", [])
     notices = _official_index(root, folder, course_id, "announcements", [])
@@ -402,6 +431,20 @@ def campus_course(root: Path, course_id: str) -> dict:
             'submission_state': 'unknown', 'due_at': '', 'due_at_label': '',
             'status_label': '请在教学网核对测验截止时间、作答与提交状态。'})
     summary = _summary_marker(folder)
+    try:
+        from ..lecture_source_download import list_selectable_course_materials
+
+        selectable_materials = [
+            {
+                "index": m["index"],
+                "title": m["title"],
+                "material_path": m["material_path"],
+                "filename": m["filename"],
+            }
+            for m in list_selectable_course_materials(folder)
+        ]
+    except Exception:
+        selectable_materials = []
     result = {
         "id": course_id,
         "title": title,
@@ -410,6 +453,7 @@ def campus_course(root: Path, course_id: str) -> dict:
         "lessons": lessons,
         "unassigned_materials": unassigned,
         "all_materials": all_materials,
+        "selectable_materials": selectable_materials,
         "announcements": [{**item, "source_url": announcement_source_url(course_id, str(item.get("id") or "")), "posted_at_label": display_campus_time(item.get("posted_at"))}
                           for item in notices if isinstance(item, dict)] if isinstance(notices, list) else [],
         "announcement_tasks": distinct_announcement_tasks(course_id, notices, assignments if isinstance(assignments, list) else []) if isinstance(notices, list) else [],

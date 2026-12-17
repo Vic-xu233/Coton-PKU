@@ -591,6 +591,7 @@ def recognize_blackboard_frames(
     vision_ask: Callable[[bytes, str], str] | None = None,
     max_frames: int = MAX_BOARD_OCR_FRAMES,
     course_title: str = "",
+    stage: Callable[[str], None] | None = None,
 ) -> list[dict]:
     """Recognize formulas/text on pure blackboard keyframes and return courseware-compatible rows."""
     keyframes_dir = Path(job_dir) / "keyframes"
@@ -665,13 +666,16 @@ def recognize_blackboard_frames(
 
     updated = False
     sources: list[dict] = []
-    for stamp, item, path, digest in selected:
+    total_selected = len(selected)
+    for idx, (stamp, item, path, digest) in enumerate(selected, start=1):
         name = item["file"]
         time_label = str(item.get("time") or f"{int(stamp) // 60:02d}:{int(stamp) % 60:02d}")
         entry = cached.get(name)
         if isinstance(entry, dict) and entry.get("sha256") == digest and entry.get("text"):
             text = str(entry["text"]).strip()
         elif ask_fn is not None:
+            if stage:
+                stage(f"识别黑板板书（{idx}/{total_selected} 帧）")
             spoken = transcript_board_summary(transcript, stamp)
             try:
                 enhanced = enhance_blackboard_jpeg(path)
@@ -771,6 +775,7 @@ def bootstrap_slide_ocr_for_glossary(
     *,
     course_title: str = "",
     max_frames: int = 10,
+    stage: Callable[[str], None] | None = None,
 ) -> list[dict]:
     """Run a lightweight batched VLM OCR pass on representative slide keyframes before notes.md generation.
 
@@ -841,8 +846,11 @@ def bootstrap_slide_ocr_for_glossary(
     frames_map: dict[str, dict] = {}
     batch_size = 5
     clean_course = str(course_title or "").strip()
-    for start in range(0, len(selected), batch_size):
+    total_batches = max(1, (len(selected) + batch_size - 1) // batch_size)
+    for batch_idx, start in enumerate(range(0, len(selected), batch_size), start=1):
         batch = selected[start : start + batch_size]
+        if stage:
+            stage(f"提取投影术语表（第 {batch_idx}/{total_batches} 批）")
         prepared = []
         for ts, fname, t_label, path in batch:
             b64 = _prepare_vision_jpeg_b64(path)
