@@ -84,3 +84,42 @@ def test_per_account_isolation_and_win_long_path(tmp_path):
         assert loaded == {"ok": True, "v": "2.0.0"}
     finally:
         win_long_path(deep).unlink(missing_ok=True)
+
+
+def test_mp4_in_resource_not_misclassified_as_hls_and_hls_guard():
+    import httpx
+    from pku_sync.media import _fetch_hls_playlist_text
+    from pku_sync.recordings import _pick_m3u8, _pick_mp4
+
+    content = {
+        "playback": {"url": "https://resourcese.pku.edu.cn/play/video/source.mp4"},
+        "resource": {
+            "multi_path": {
+                "fhd": "https://resourcese.pku.edu.cn/play/0/abc_1080_low.mp4",
+            }
+        },
+    }
+    assert _pick_m3u8(content) == ""
+    assert _pick_mp4(content) == "https://resourcese.pku.edu.cn/play/video/source.mp4"
+
+    content_only_resource = {
+        "resource": {"multi_path": {"fhd": "https://resourcese.pku.edu.cn/play/0/abc_1080_low.mp4"}}
+    }
+    assert _pick_m3u8(content_only_resource) == ""
+    assert _pick_mp4(content_only_resource).endswith("_1080_low.mp4")
+
+    content_real_hls = {
+        "resource": {"multi_path": {"hd": "https://resourcese.pku.edu.cn/play/0/index.m3u8?token=1"}}
+    }
+    assert _pick_m3u8(content_real_hls) == "https://resourcese.pku.edu.cn/play/0/index.m3u8?token=1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "video/mp4", "Content-Length": "2405444007"},
+            content=b"\x00\x00\x00\x20ftypisom",
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        text, _, err = _fetch_hls_playlist_text(client, "https://resourcese.pku.edu.cn/fake.m3u8")
+        assert text is None and err is not None and "non-playlist" in (err.error or "")

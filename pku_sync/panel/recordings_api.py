@@ -3365,6 +3365,8 @@ class RecordingWorkManager:
                     mark_campus_session_expired(self.settings, message)
             elif isinstance(exc, (ValueError, AIProviderError, DrainingError)):
                 message = str(exc)
+            elif type(exc).__module__.startswith(("httpx", "httpcore")):
+                message = "读取教学网录像或网络请求超时/中断；已完成的本地结果会保留，请检查网络连接后重试。"
             elif self._work and self._work.kind == "sync":
                 message = ("教学网目录已读取，但同步到 Notion 失败；已建立的页面会保留，请稍后重试。"
                            if isinstance(exc, NotionError) or "Notion" in self._work.stage else

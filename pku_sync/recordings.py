@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import time
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -219,6 +220,48 @@ def _apply_subject_info(recording: Recording, data: dict) -> None:
     recording.m3u8_url = _pick_m3u8(content)
 
 
+def _looks_like_m3u8(url: str) -> bool:
+    cleaned = _unescape(str(url or ""))
+    if not cleaned.startswith("http"):
+        return False
+    path = urlsplit(cleaned).path.lower()
+    return path.endswith(".m3u8") or ".m3u8" in cleaned.lower()
+
+
+def _looks_like_mp4(url: str) -> bool:
+    cleaned = _unescape(str(url or ""))
+    if not cleaned.startswith("http"):
+        return False
+    path = urlsplit(cleaned).path.lower()
+    return path.endswith(".mp4") or ".mp4" in path
+
+
+def _resource_urls(content: dict) -> list[str]:
+    resource = content.get("resource")
+    if isinstance(resource, str) and resource.strip():
+        try:
+            resource = json.loads(resource)
+        except json.JSONDecodeError:
+            resource = None
+    urls: list[str] = []
+    if isinstance(resource, dict):
+        multi = resource.get("multi_path") or {}
+        if isinstance(multi, dict):
+            for quality in ("fhd", "hd", "sd"):
+                url = multi.get(quality)
+                if url and str(url).startswith("http"):
+                    urls.append(_unescape(str(url)))
+        paths = resource.get("path")
+        if isinstance(paths, list):
+            for entry in paths:
+                url = entry.get("url") if isinstance(entry, dict) else entry
+                if url and str(url).startswith("http"):
+                    urls.append(_unescape(str(url)))
+        elif isinstance(paths, str) and paths.startswith("http"):
+            urls.append(_unescape(paths))
+    return urls
+
+
 def _pick_mp4(content: dict) -> str:
     """Prefer the campus-hosted copy; vendor URLs carry expiring tokens."""
     playback = content.get("playback") or {}
@@ -230,6 +273,9 @@ def _pick_mp4(content: dict) -> str:
             candidates.append(name)
 
     candidates.append((content.get("firm_source") or {}).get("contents"))
+    for url in _resource_urls(content):
+        if _looks_like_mp4(url):
+            candidates.append(url)
 
     for candidate in candidates:
         if candidate and str(candidate).startswith("http"):
@@ -238,28 +284,9 @@ def _pick_mp4(content: dict) -> str:
 
 
 def _pick_m3u8(content: dict) -> str:
-    resource = content.get("resource")
-    if isinstance(resource, str) and resource.strip():
-        try:
-            resource = json.loads(resource)
-        except json.JSONDecodeError:
-            resource = None
-
-    if isinstance(resource, dict):
-        multi = resource.get("multi_path") or {}
-        for quality in ("fhd", "hd", "sd"):
-            url = multi.get(quality)
-            if url and str(url).startswith("http"):
-                return _unescape(str(url))
-
-        paths = resource.get("path")
-        if isinstance(paths, list):
-            for entry in paths:
-                url = entry.get("url") if isinstance(entry, dict) else entry
-                if url and str(url).startswith("http"):
-                    return _unescape(str(url))
-        elif isinstance(paths, str) and paths.startswith("http"):
-            return _unescape(paths)
+    for url in _resource_urls(content):
+        if _looks_like_m3u8(url):
+            return url
 
     blob = json.dumps(content, ensure_ascii=False)
     match = _M3U8_RE.search(blob)
