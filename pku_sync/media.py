@@ -551,6 +551,50 @@ def _master_variant(raw: str, playlist_url: str) -> str:
             else min(options, key=lambda item: item[1]))[2]
 
 
+_MAX_HLS_PLAYLIST_BYTES = 16 * 1024 * 1024
+
+
+def _fetch_hls_playlist_text(
+    client: httpx.Client, url: str
+) -> tuple[str | None, str, DownloadResult | None]:
+    """Stream-fetch an HLS playlist with size/content-type guards so binary media never stalls RAM."""
+    try:
+        with client.stream("GET", url, headers=_hls_headers(client), follow_redirects=True) as resp:
+            final_url = str(resp.url)
+            if resp.status_code != 200:
+                return None, final_url, DownloadResult(
+                    path=None, error=f"HLS playlist HTTP {resp.status_code}", http_status=resp.status_code
+                )
+            ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if ctype.startswith(("video/", "audio/")) or ctype == "application/octet-stream":
+                return None, final_url, DownloadResult(
+                    path=None, error=f"HLS URL returned non-playlist media ({ctype})"
+                )
+            clen = resp.headers.get("content-length")
+            if clen and clen.isdigit() and int(clen) > _MAX_HLS_PLAYLIST_BYTES:
+                return None, final_url, DownloadResult(
+                    path=None, error="HLS playlist exceeds size limit"
+                )
+            buf = bytearray()
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    continue
+                if not buf:
+                    probe = chunk[:256]
+                    if b"\x00" in probe or (len(probe) >= 16 and b"#EXTM3U" not in probe.lstrip(b"\xef\xbb\xbf \t\r\n")):
+                        return None, final_url, DownloadResult(
+                            path=None, error="HLS URL did not return an M3U8 playlist"
+                        )
+                buf.extend(chunk)
+                if len(buf) > _MAX_HLS_PLAYLIST_BYTES:
+                    return None, final_url, DownloadResult(
+                        path=None, error="HLS playlist exceeds size limit"
+                    )
+            return buf.decode("utf-8", errors="replace"), final_url, None
+    except (httpx.HTTPError, OSError) as exc:
+        return None, url, DownloadResult(path=None, error=str(exc))
+
+
 def _download_hls_segments(
     client: httpx.Client, url: str, target: Path, workers: int = HLS_WORKERS,
     progress: DownloadProgress | None = None,
@@ -566,22 +610,25 @@ def _download_hls_segments(
     if target.exists() and target.stat().st_size > 1_000_000:
         return DownloadResult(path=target, skipped=True)
 
+    playlist_text = ""
+    segments: list[HlsSegment] = []
+    is_master = False
     for _ in range(3):
-        resp = client.get(url, headers=_hls_headers(client), follow_redirects=True)
-        if resp.status_code != 200:
-            return DownloadResult(path=None, error=f"HLS playlist HTTP {resp.status_code}",
-                                  http_status=resp.status_code)
-        segments, is_master = _parse_media_playlist(resp.text, str(resp.url))
+        playlist_text_opt, final_url, err = _fetch_hls_playlist_text(client, url)
+        if err is not None or playlist_text_opt is None:
+            return err or DownloadResult(path=None, error="HLS playlist fetch failed")
+        playlist_text = playlist_text_opt
+        segments, is_master = _parse_media_playlist(playlist_text, final_url)
         if not is_master:
             break
-        url = _master_variant(resp.text, str(resp.url))
+        url = _master_variant(playlist_text, final_url)
         if not url:
             return DownloadResult(path=None, error="HLS master playlist has no variant")
     if is_master or not segments:
         return DownloadResult(path=None, error="HLS playlist has no supported segments")
 
     media_sequence = 0
-    for line in resp.text.splitlines():
+    for line in playlist_text.splitlines():
         if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
             try:
                 media_sequence = int(line.split(":", 1)[1].strip())
@@ -1275,23 +1322,25 @@ def _open_hls_memory_stream(
     client: httpx.Client, url: str, progress: DownloadProgress | None = None
 ) -> tuple[_HlsMemoryStream | None, DownloadResult]:
     """Open an HLS playlist as an in-memory MPEG-TS stream (zero disk files)."""
+    playlist_text = ""
+    segments: list[HlsSegment] = []
+    is_master = False
     for _ in range(3):
-        resp = client.get(url, headers=_hls_headers(client), follow_redirects=True)
-        if resp.status_code != 200:
-            return None, DownloadResult(
-                path=None, error=f"HLS playlist HTTP {resp.status_code}", http_status=resp.status_code
-            )
-        segments, is_master = _parse_media_playlist(resp.text, str(resp.url))
+        playlist_text_opt, final_url, err = _fetch_hls_playlist_text(client, url)
+        if err is not None or playlist_text_opt is None:
+            return None, err or DownloadResult(path=None, error="HLS playlist fetch failed")
+        playlist_text = playlist_text_opt
+        segments, is_master = _parse_media_playlist(playlist_text, final_url)
         if not is_master:
             break
-        url = _master_variant(resp.text, str(resp.url))
+        url = _master_variant(playlist_text, final_url)
         if not url:
             return None, DownloadResult(path=None, error="HLS master playlist has no variant")
     if is_master or not segments:
         return None, DownloadResult(path=None, error="HLS playlist has no supported segments")
 
     media_sequence = 0
-    for line in resp.text.splitlines():
+    for line in playlist_text.splitlines():
         if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
             try:
                 media_sequence = int(line.split(":", 1)[1].strip())
