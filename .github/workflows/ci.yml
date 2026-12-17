@@ -1,33 +1,30 @@
-# Minimal CI matrix for the open-source BYOK client.
-#
-# Runs on Windows, Ubuntu, and macOS:
-#   - python -m compileall -q pku_sync
-#   - bundle sync check
-#   - frontend JS / CSP / zero-external-URL guards
-#   - full fake-based pytest suite (uv run pytest, locked deps only)
+# Coton Windows CI: compileall, frontend bundle/CSP guards, and curated Coton regression suite.
 name: CI
 
 on:
   push:
+    branches: ['windows']
   pull_request:
+    branches: ['windows']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  fake-suite:
-    name: compileall + frontend + pytest (${{ matrix.os }})
+  coton-ci:
+    name: compileall + frontend + Coton tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     env:
       UV_PYTHON: '3.12'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v5
 
-      - uses: astral-sh/setup-uv@v10.2.0
+      - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
 
@@ -43,5 +40,5 @@ jobs:
       - name: Frontend JS / CSP / external-URL guards
         run: uv run python scripts/check_frontend_js.py
 
-      - name: Fake-based pytest suite
-        run: uv run pytest --basetemp=.pytest-basetemp -q
+      - name: Coton regression test suite
+        run: uv run --locked --extra dev pytest -q

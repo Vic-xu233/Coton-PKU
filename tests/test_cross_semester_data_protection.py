@@ -102,12 +102,16 @@ def test_background_sync_discovery_preserves_previous_semester_courses(tmp_path,
     ids = manager._background_course_ids(lambda _stage: None)
 
     assert ids == ["_new_cs_1"]
-    assert old_math.is_dir(), "Previous semester course folder must NOT be deleted on sync"
-    assert (old_math / "recordings" / "2026-09-01_第1讲" / "notes.md").is_file()
-    assert old_pe.is_dir(), "Second previous semester course folder must NOT be deleted on sync"
-    assert new_cs.is_dir()
+    acct_root = Path(settings.data_dir)
+    migrated_math = acct_root / old_math.name
+    migrated_pe = acct_root / old_pe.name
+    migrated_cs = acct_root / new_cs.name
+    assert migrated_math.is_dir(), "Previous semester course folder must NOT be deleted on sync"
+    assert (migrated_math / "recordings" / "2026-09-01_第1讲" / "notes.md").is_file()
+    assert migrated_pe.is_dir(), "Second previous semester course folder must NOT be deleted on sync"
+    assert migrated_cs.is_dir()
 
-    diff = json.loads((tmp_path / "portal-catalog-diff.json").read_text("utf-8"))
+    diff = json.loads((acct_root / "portal-catalog-diff.json").read_text("utf-8"))
     assert diff["out_of_sync"] is True
     assert set(diff["stale_course_ids"]) == {"_old_math_1", "_old_pe_1"}
 

@@ -28,6 +28,7 @@ from fastapi import Body, FastAPI, HTTPException, File, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..auth import CampusLoginRejected
 from ..envfile import write_env_values
 from ..notion_login import env_file_path
 from ..notion import NotionError
@@ -234,6 +235,35 @@ def _format_incomplete_transcription_error(failure: str, suffix: str) -> str:
     if clean_suffix and clean_suffix in clean_failure:
         return f"转写没有完成：{clean_failure}。"
     return f"转写没有完成：{clean_failure}。{suffix}"
+
+
+_URL_REDACT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _format_stream_open_error(detail: str) -> str:
+    """Format a recording stream/download opening error without leaking signed URLs."""
+    clean = _URL_REDACT_RE.sub("", str(detail or "")).strip()
+    clean = " ".join(clean.split())[:220].rstrip("。")
+    if not clean or clean == "录像流打开失败":
+        return "录像读取没有完成，请检查网络连接后重试。"
+    low = clean.lower()
+    if any(
+        token in low
+        for token in ("no media url", "no playback url", "player did not expose", "no player on page")
+    ):
+        return "录像读取没有完成：该讲录像暂未开放或尚未生成可播放地址，请稍后重试。"
+    if low.startswith(("http 401", "http 403")):
+        return "录像读取没有完成：录像访问权限校验失败（登录可能已过期），请前往「教学网连接」重新登录后重试。"
+    if low.startswith("http 404"):
+        return "录像读取没有完成：该讲录像地址已失效或暂不可用（HTTP 404），请点击「更新这门课」刷新目录后重试。"
+    if low.startswith("http 5"):
+        return f"录像读取没有完成：教学网录播服务器暂时异常（{clean}），请稍后重试。"
+    if _HAS_CJK_RE.search(clean):
+        if clean.startswith("录像读取没有完成"):
+            return f"{clean}。"
+        return f"录像读取没有完成：{clean}。"
+    return "录像读取没有完成，请检查网络连接或代理设置后重试。"
 
 
 @contextmanager
@@ -2231,7 +2261,7 @@ def publish_notes(job: RecordingJob, lecture_id: str, notion_token: str, *,
         return url
 
 class RecordingWorkManager:
-    def __init__(self, settings):
+    def __init__(self, settings, *, startup_cleanup=True):
         self.settings = settings
         self._lock = threading.RLock()
         self._cancel_sync = threading.Event()
@@ -2250,7 +2280,7 @@ class RecordingWorkManager:
         self._background_recovered = False
         self._fc_spill_reason = ""
         self._holds_queue_slot = False
-        if __import__("os").environ.get("PKU_DESKTOP_APP") == "1":
+        if startup_cleanup and os.environ.get("PKU_DESKTOP_APP") == "1":
             self._cleanup_transient_recordings()
         self._restore_background()
 
@@ -2288,7 +2318,8 @@ class RecordingWorkManager:
         except Exception:
             pass
         try:
-            value = json.loads(self._background_path().read_text("utf-8"))
+            from ..storage_paths import win_long_path
+            value = json.loads(win_long_path(self._background_path()).read_text("utf-8"))
             rows = value.get("course_results")
             if (value.get("account_binding") != self._account_binding()
                     or value.get("scope") != "background" or value.get("kind") != "sync"
@@ -2526,12 +2557,13 @@ class RecordingWorkManager:
         return Path(self.settings.data_dir) / ".account-catalog" / namespace / "background-sync-state.json"
 
     def _save_background(self):
+        from ..storage_paths import win_long_path
         with self._lock:
             value = self._background_snapshot()
             value["account_binding"] = self._background_binding
-            path = self._background_state_path
+            path = win_long_path(self._background_state_path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+            temporary = win_long_path(self._background_state_path.with_name(self._background_state_path.name + "." + uuid.uuid4().hex[:8] + ".tmp"))
             temporary.write_text(json.dumps(value, ensure_ascii=False), "utf-8")
             temporary.replace(path)
 
@@ -3003,6 +3035,9 @@ class RecordingWorkManager:
                 self._save_background()
                 try:
                     result = self._run_background_course(row["course_id"])
+                except CampusLoginRejected:
+                    row.update(state="interrupted", retryable=True)
+                    raise
                 except ValueError as exc:
                     if self._background_cancel.is_set() or self._account_binding() != self._background_binding:
                         row.update(state="interrupted", retryable=True)
@@ -3080,7 +3115,11 @@ class RecordingWorkManager:
             logger.exception("background course refresh stopped")
             with self._lock:
                 self._background["state"] = "cancelled" if self._background_cancel.is_set() else "failed"
-                self._background["error"] = str(exc) if isinstance(exc, ValueError) else "后台更新中断，已有课程保留，请检查连接后恢复。"
+                self._background["error"] = (
+                    str(exc)
+                    if isinstance(exc, (ValueError, CampusLoginRejected))
+                    else "后台更新中断，已有课程保留，请检查连接后恢复。"
+                )
             if isinstance(auto_ctx, dict) and auto_ctx.get("enabled"):
                 try:
                     from .course_tracker import record_auto_track_result
@@ -4088,8 +4127,12 @@ class RecordingWorkManager:
                             )
                         finally:
                             client.close()
-                        if any(error.startswith("stream: ") for error in result.errors):
-                            raise ValueError("录像读取没有完成，请检查网络连接后重试。")
+                        stream_failure = next(
+                            (error.removeprefix("stream: ") for error in result.errors if error.startswith("stream: ")),
+                            "",
+                        )
+                        if stream_failure or any(error.startswith("stream: ") for error in result.errors):
+                            raise ValueError(_format_stream_open_error(stream_failure))
                         if not result.notes:
                             logger.warning("recording processing incomplete: %s", [error.split(":", 1)[0] for error in result.errors])
                             if not result.transcribed:
@@ -4117,6 +4160,8 @@ class RecordingWorkManager:
                             finally:
                                 client.close()
                             if downloaded.path is None:
+                                if downloaded.error:
+                                    raise ValueError(_format_stream_open_error(downloaded.error))
                                 raise ValueError("录像下载没有完成，请稍后重试。")
                         if job.video.exists():
                             source_paths, source_failures = prepare_lesson_sources(
