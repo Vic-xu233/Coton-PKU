@@ -120,11 +120,32 @@ def collect_jobs(root: Path, course_filter: str = "") -> list[RecordingJob]:
         if canonical:
             snapshot = canonical["snapshot"]
             course_name = snapshot["course"]["name"]
-            private = {entry.get("recorded_at"): entry for entry in entries if isinstance(entry, dict)}
-            entries = [{**{key: value for key, value in private.get(row["recorded_at"], {}).items()
-                           if key in {"play_url", "mp4_url", "m3u8_url", "platform_course_id", "subject_id", "room", "unavailable_reason"}},
-                        **row, "course_id": snapshot["course_id"]}
-                       for row in snapshot["sections"]["recordings"]["items"]]
+            private_by_sid = {
+                entry.get("source_id"): entry
+                for entry in entries
+                if isinstance(entry, dict) and entry.get("source_id")
+            }
+            private_by_at = {
+                entry.get("recorded_at"): entry
+                for entry in entries
+                if isinstance(entry, dict) and entry.get("recorded_at")
+            }
+            entries = [
+                {
+                    **{
+                        key: value
+                        for key, value in (
+                            private_by_sid.get(row.get("source_id"))
+                            or private_by_at.get(row["recorded_at"])
+                            or {}
+                        ).items()
+                        if key in {"play_url", "mp4_url", "m3u8_url", "platform_course_id", "subject_id", "room", "unavailable_reason"}
+                    },
+                    **row,
+                    "course_id": snapshot["course_id"],
+                }
+                for row in snapshot["sections"]["recordings"]["items"]
+            ]
         for entry in entries:
             try:
                 recording = Recording.model_validate(entry)
