@@ -19,11 +19,13 @@ they are discovered rather than configured.
 
 from __future__ import annotations
 
+import base64
+from collections import Counter
 import json
 import logging
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -45,6 +47,12 @@ PLAYER_ORIGIN = "https://onlineroomse.pku.edu.cn"
 BB_ORIGIN = "https://course.pku.edu.cn"
 
 _PLAY_LINK_RE = re.compile(r'href="([^"]*playVideo\.action\?[^"]*token=[^"]+)"', re.I)
+_NEXT_PAGE_RE = re.compile(
+    r'<a\b[^>]*\b(?:id="listContainer_nextpage_(?:top|bot)"|title="下一页")[^>]*\bhref="([^"]+)"'
+    r'|<a\b[^>]*\bhref="([^"]+)"[^>]*\b(?:id="listContainer_nextpage_(?:top|bot)"|title="下一页")',
+    re.I,
+)
+_MAX_VIDEO_LIST_PAGES = 20
 _ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.I | re.S)
 _CELL_RE = re.compile(r"<t[dh][^>]*>(.*?)</t[dh]>", re.I | re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -57,28 +65,120 @@ _HEADERS = ("名称", "时间", "教师", "操作")
 _LABEL_RE = re.compile(rf"^({'|'.join(_HEADERS)})\s*[:：]\s*")
 
 
+def _extract_next_video_list_url(html: str) -> str:
+    match = _NEXT_PAGE_RE.search(html)
+    if not match:
+        return ""
+    raw = _unescape(match.group(1) or match.group(2) or "")
+    if not raw or raw.startswith("#") or raw.lower().startswith("javascript:"):
+        return ""
+    return raw
+
+
+def _jwt_recording_ids(play_url: str) -> tuple[str, str]:
+    """Decode non-secret ``(hqySubId, hqyCourseId)`` from a PKU playVideo JWT query token."""
+    try:
+        token = (parse_qs(urlsplit(play_url).query).get("token") or [""])[0]
+        parts = token.split(".")
+        if len(parts) != 3:
+            return "", ""
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        sub_id = str(payload.get("hqySubId") or "").strip()
+        plat_cid = str(payload.get("hqyCourseId") or "").strip()
+        return sub_id, plat_cid
+    except Exception:
+        return "", ""
+
+
+def _disambiguate_parallel_sessions(recordings: list[Recording], course_id: str) -> list[Recording]:
+    """Handle courses with multiple parallel discussion sessions sharing identical ``recorded_at``.
+
+    Ordinary single-section courses (no duplicate timestamps) are returned completely untouched.
+    """
+    counts = Counter(rec.recorded_at for rec in recordings if rec.recorded_at)
+    dup_times = {ts for ts, cnt in counts.items() if cnt > 1}
+    if not dup_times:
+        return recordings
+
+    from .catalog_schema import fingerprint
+
+    for ts in dup_times:
+        group = [rec for rec in recordings if rec.recorded_at == ts]
+        extracted: list[tuple[Recording, str, str]] = []
+        for rec in group:
+            sub_id, plat_cid = _jwt_recording_ids(rec.play_url)
+            if sub_id and not rec.subject_id:
+                rec.subject_id = sub_id
+            if plat_cid and not rec.platform_course_id:
+                rec.platform_course_id = plat_cid
+            extracted.append((rec, rec.subject_id, rec.platform_course_id))
+        sub_ids = [sub_id for _, sub_id, _ in extracted]
+        if any(not sid for sid in sub_ids) or len(set(sub_ids)) != len(sub_ids):
+            continue
+        ordered = sorted(
+            extracted,
+            key=lambda item: (
+                int(item[2]) if item[2].isdigit() else 0,
+                int(item[1]) if item[1].isdigit() else 0,
+                item[1],
+            ),
+        )
+        for idx, (rec, sub_id, _) in enumerate(ordered, 1):
+            rec.source_id = "pku:recording:" + fingerprint(
+                {"course": course_id, "start": rec.recorded_at, "subject_id": sub_id}
+            )[:32]
+            if f"(班{idx})" not in rec.title:
+                rec.title = f"{rec.title} (班{idx})"
+    return recordings
+
+
 def list_recordings(client: httpx.Client, course_id: str) -> list[Recording]:
-    resp = client.get(
-        VIDEO_LIST,
-        params={
-            "course_id": course_id,
-            "mode": "view",
-            "sortDir": "ASCENDING",
-            "editPaging": "true",
-        },
-    )
-    if is_blackboard_login_response(resp):
-        raise CampusSessionExpired(EXPIRED_COOKIE_SESSION_MESSAGE)
-    resp.raise_for_status()
-    if (sum(label in resp.text for label in _HEADERS) < 2
+    all_recordings: list[Recording] = []
+    seen_play_urls: set[str] = set()
+    visited_urls: set[str] = set()
+
+    next_url: str | None = VIDEO_LIST
+    next_params: dict[str, str] | None = {
+        "course_id": course_id,
+        "mode": "view",
+        "sortDir": "ASCENDING",
+        "editPaging": "true",
+        "numResults": "60",
+    }
+
+    for page_idx in range(_MAX_VIDEO_LIST_PAGES):
+        resp = client.get(next_url, params=next_params)
+        if is_blackboard_login_response(resp):
+            raise CampusSessionExpired(EXPIRED_COOKIE_SESSION_MESSAGE)
+        resp.raise_for_status()
+        html = resp.text
+        if page_idx == 0 and (
+            sum(label in html for label in _HEADERS) < 2
             and not re.search(
                 r"暂无(?:录像|录播|视频)|没有(?:录像|录播|视频)|(?:课堂实录|录播|录像)[^<]{0,12}(?:未开放|暂未开放|未开通)",
-                resp.text,
-            )):
-        raise ValueError("教学网录像目录未返回完整页面，禁止作为空目录同步。")
-    if re.search(r"(?:下一页|nextPage|paging_next)", resp.text, re.I):
-        raise ValueError("教学网录像目录仍有分页，快照不完整。")
-    return _parse_video_list(resp.text, course_id)
+                html,
+            )
+        ):
+            raise ValueError("教学网录像目录未返回完整页面，禁止作为空目录同步。")
+
+        for rec in _parse_video_list(html, course_id):
+            if rec.play_url not in seen_play_urls:
+                seen_play_urls.add(rec.play_url)
+                all_recordings.append(rec)
+
+        candidate_next = _extract_next_video_list_url(html)
+        if candidate_next and candidate_next not in visited_urls:
+            visited_urls.add(candidate_next)
+            next_url = candidate_next
+            next_params = None
+            continue
+
+        if re.search(r"(?:下一页|nextPage|paging_next)", html, re.I):
+            raise ValueError("教学网录像目录仍有分页，快照不完整。")
+        return _disambiguate_parallel_sessions(all_recordings, course_id)
+
+    raise ValueError("教学网录像目录仍有分页，快照不完整。")
 
 
 def _parse_video_list(html: str, course_id: str) -> list[Recording]:

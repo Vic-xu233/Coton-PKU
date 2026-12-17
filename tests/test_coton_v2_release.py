@@ -123,3 +123,48 @@ def test_mp4_in_resource_not_misclassified_as_hls_and_hls_guard():
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         text, _, err = _fetch_hls_playlist_text(client, "https://resourcese.pku.edu.cn/fake.m3u8")
         assert text is None and err is not None and "non-playlist" in (err.error or "")
+
+
+def test_list_recordings_pagination_and_parallel_sessions():
+    import base64
+    import httpx
+    from pku_sync.recordings import list_recordings
+
+    def make_tok(sub_id: str, cid: str) -> str:
+        payload = base64.urlsafe_b64encode(
+            json.dumps({"hqySubId": sub_id, "hqyCourseId": cid}).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        return f"eyJ0eXAiOiJKV1QifQ.{payload}.sig"
+
+    t1 = make_tok("4479766", "198178")
+    t2 = make_tok("4479798", "198182")
+    t3 = make_tok("4499000", "198178")
+    page1 = (
+        "<table><tr><th>名称</th><th>时间</th><th>教师</th><th>操作</th></tr>"
+        f'<tr><td>2026-12-11第5-6节</td><td>2026-12-11 13:00:00</td><td>李老师</td><td><a href="playVideo.action?token={t1}">播放</a></td></tr>'
+        f'<tr><td>2026-12-11第5-6节</td><td>2026-12-11 13:00:00</td><td>李老师</td><td><a href="playVideo.action?token={t2}">播放</a></td></tr>'
+        '</table><a id="listContainer_nextpage_top" title="下一页" href="/webapps/bb-streammedia-hqy-BBLEARN/videoList.action?course_id=_1_1&startIndex=60">下一页</a>'
+    )
+    page2 = (
+        "<table><tr><th>名称</th><th>时间</th><th>教师</th><th>操作</th></tr>"
+        f'<tr><td>2026-12-04第5-6节</td><td>2026-12-04 13:00:00</td><td>李老师</td><td><a href="playVideo.action?token={t3}">播放</a></td></tr>'
+        "</table>"
+    )
+    seen_queries = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q = request.url.query.decode()
+        seen_queries.append(q)
+        return httpx.Response(200, text=page2 if "startIndex=60" in q else page1)
+
+    with httpx.Client(base_url="https://course.pku.edu.cn", transport=httpx.MockTransport(handler)) as client:
+        recs = list_recordings(client, "_1_1")
+
+    assert any("numResults=60" in q for q in seen_queries)
+    assert len(recs) == 3
+    dup_rows = [r for r in recs if r.recorded_at == "2026-12-11 13:00:00"]
+    assert len(dup_rows) == 2
+    assert {r.title for r in dup_rows} == {"2026-12-11第5-6节 (班1)", "2026-12-11第5-6节 (班2)"}
+    assert len({r.source_id for r in dup_rows}) == 2
+    unique_row = next(r for r in recs if r.recorded_at == "2026-12-04 13:00:00")
+    assert unique_row.title == "2026-12-04第5-6节" and not unique_row.source_id
