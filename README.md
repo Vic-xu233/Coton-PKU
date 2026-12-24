@@ -13,7 +13,7 @@
   <a href="https://github.com/Vic-xu233/Coton-PKU/releases">查看全部历史版本</a>
 </p>
 
-- **致谢与开源协议**：Coton（Course to Notes）由 `kiwi_Vic` 基于 [Suiseiseki-2016/PKU-All-in-One](https://github.com/Suiseiseki-2016/PKU-All-in-One) v0.1.68 利用Gemini独立开发和维护，与PKU及上游项目均无隶属关系，项目原作者构建了免部署在线云端网页版工作台：https://pku.aeoluswu.info ，并为新注册用户提供了免费生成次数，本人在次数用完后基于作者的源代码clone构建了此本地版本，实现压缩包解压开箱即用等多种功能升级和细节优化。
+- **致谢与开源协议**：Coton（Course to Notes）由 `kiwi_Vic` 基于 [Suiseiseki-2016/PKU-All-in-One](https://github.com/Suiseiseki-2016/PKU-All-in-One) v0.1.68 利用Gemini独立开发和维护，与PKU及上游项目均无隶属关系，项目原作者构建了免部署在线云端网页版工作台：https://pku.aeoluswu.info ，并为新注册用户提供了免费生成次数，本人在次数用完后基于作者的源代码clone构建了此本地版本，实现压缩包解压开箱即用等多种功能升级和细节优化。技术支持：下载安装包打开脚本页面后左下有邮箱。
 ## 导出讲义效果预览
 
 以下均为 Coton 根据真实课堂回放自动生成的精编考点讲义 PDF 实拍样例（支持考点速览、对比表格、自动流程图解与数学公式排版）：
@@ -66,7 +66,7 @@
 
 2. **配置 AI 模型（BYOK）**
    进入「模型配置」，填入你自己的 API Key，测试连通后点击「保存模型配置并应用」：
-   - **推荐省钱组合（约 ¥0.7 / 节 2 小时课）**：前往 **DeepSeek** 与 **阿里云百炼** 控制台申请 API Key，各充值 **5–10 元** 即可使用很久（例如用阿里云百炼 `qwen-audio-3.1-asr-flash` 转写语音 + `qwen3-vl-plus` 识别板书，用 DeepSeek 整理精编讲义；百炼语音与视觉可共用同一个 Key）。
+   - **推荐省钱组合（约 ¥0.7 / 节 2 小时课）**：前往 **DeepSeek** 与 **阿里云百炼** 控制台申请 API Key，各充值 **5–10 元** 即可使用很久（例如用阿里云百炼 `qwen-audio-3.1-asr-flash` 转写语音 + `qwen3-vl-plus` 识别板书，用 DeepSeek 整理精编讲义；百炼语音与视觉可共用同一个 Key）。阿里百炼控制台：https://bailian.console.aliyun.com/ 在页面左下点击api_key 注册/创建/支付后可用，deepseek开放平台 https://platform.deepseek.com/ 页面比阿里简洁很多，直接注册账号后创建API即可。
    - **免费离线转写（可选）**：也可切换为本机 **Faster-Whisper**（需额外安装组件并下载模型；Windows 下可在网页内自动检测 NVIDIA 显卡并按需一键装卸 CUDA 12，无需另装系统 CUDA Toolkit）。
 
 3. **试整理一讲并导出**
